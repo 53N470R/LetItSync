@@ -1,0 +1,18 @@
+# Render Blueprint: New > Blueprint > pick this repo. Render asks for the two Supabase values.
+services:
+  - type: web
+    name: letitsync
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: SUPABASE_BUCKET
+        value: letitsync

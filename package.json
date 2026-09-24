@@ -1,0 +1,20 @@
+{
+  "name": "letitsync",
+  "version": "1.0.0",
+  "description": "Listen to music together, perfectly in sync, on every device.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "icons": "node scripts/make-icons.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^5.2.1",
+    "multer": "^2.4.0",
+    "music-metadata": "^11.15.0",
+    "ws": "^8.21.3"
+  }
+}

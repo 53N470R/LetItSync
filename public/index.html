@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>LetItSync</title>
+  <meta name="description" content="Listen to music together, in sync, on every device.">
+  <meta name="theme-color" content="#0e0e0f" id="themeColor">
+  <meta name="color-scheme" content="light dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="LetItSync">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <script>
+    // Apply the saved theme before first paint so there's no flash.
+    try { const t = JSON.parse(localStorage.getItem('lis.theme')); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch {}
+  </script>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<!-- ============================== HOME ============================== -->
+<div id="home" class="screen">
+  <div class="home-top">
+    <button class="icon-btn theme-btn" aria-label="Switch light or dark mode" title="Light / dark"></button>
+  </div>
+  <div class="home-wrap">
+    <div class="brand">
+      <img src="/icons/icon.svg" alt="" class="brand-logo">
+      <h1>LetItSync</h1>
+    </div>
+
+    <label class="field">
+      <span>Your name</span>
+      <input id="nameInput" maxlength="24" autocomplete="nickname" placeholder="e.g. Manish">
+    </label>
+
+    <div class="seg" role="tablist">
+      <button class="seg-btn active" data-mode="join" role="tab">Join a room</button>
+      <button class="seg-btn" data-mode="create" role="tab">Create a room</button>
+    </div>
+
+    <div class="panel" id="joinPanel">
+      <label class="field">
+        <span>Room code</span>
+        <input id="joinCode" class="code-input" maxlength="5" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="•••••">
+      </label>
+      <button id="joinBtn" class="btn primary block">Join</button>
+    </div>
+
+    <div class="panel hidden" id="createPanel">
+      <div class="choice">
+        <label><input type="radio" name="codeKind" value="random" checked> Random code</label>
+        <label><input type="radio" name="codeKind" value="custom"> Pick my own</label>
+      </div>
+      <label class="field hidden" id="customField">
+        <span>5 letters or numbers</span>
+        <input id="customCode" class="code-input" maxlength="5" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="PARTY">
+      </label>
+      <button id="createBtn" class="btn primary block">Create</button>
+    </div>
+
+    <p id="homeError" class="error" role="alert"></p>
+
+    <div id="recentWrap" class="recent hidden">
+      <span class="label">Recent rooms</span>
+      <ul id="recentList" class="recent-list"></ul>
+    </div>
+  </div>
+</div>
+
+<!-- ============================== ROOM ============================== -->
+<div id="room" class="screen hidden">
+  <header class="topbar">
+    <button id="leaveBtn" class="icon-btn" aria-label="Leave room" title="Leave room"></button>
+    <button id="codeBtn" class="room-code" title="Share this room">
+      <span class="label">Room</span>
+      <b id="roomCode">-----</b>
+      <span class="share-ico" id="shareIco"></span>
+    </button>
+    <div class="topbar-right">
+      <button class="icon-btn theme-btn" aria-label="Switch light or dark mode" title="Light / dark"></button>
+      <button id="statusBtn" class="status-btn" aria-label="People in this room" title="People in this room">
+        <span class="dot" id="connDot"></span>
+        <span id="memberCount">0</span>
+        <span class="status-sep"></span>
+        <span class="listen-count" id="listenCount"></span>
+      </button>
+    </div>
+  </header>
+
+  <div class="volume-row">
+    <button class="icon-btn sm mute-btn" aria-label="Mute" title="Mute"></button>
+    <input type="range" class="vol-range" min="0" max="100" step="1" value="100" aria-label="Volume on this device only" title="Volume on this device only">
+    <span class="vol-val"></span>
+    <span class="vol-note hidden">Use your phone's volume buttons</span>
+  </div>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="queue">Queue</button>
+    <button class="tab" data-tab="library">Library</button>
+    <button class="tab" data-tab="tune">Tune</button>
+  </nav>
+
+  <main id="main">
+    <!-- QUEUE -->
+    <section class="tab-page active" id="tab-queue">
+      <div id="nowCard" class="now-card"></div>
+
+      <div class="section-head">
+        <h3>Up next <span class="count" id="queueCount"></span></h3>
+        <div class="head-actions">
+          <button class="text-btn" id="shuffleBtn"></button>
+          <button class="text-btn" id="clearQueueBtn">Clear</button>
+        </div>
+      </div>
+      <ul id="queueList" class="list drop-list"></ul>
+      <p class="empty hidden" id="queueEmpty">Nothing queued. New uploads land here automatically, or add songs from the <a href="#" data-goto="library">Library</a>.</p>
+
+      <div class="section-head">
+        <h3>Recently played</h3>
+        <div class="head-actions"><button class="text-btn" id="clearHistoryBtn">Clear</button></div>
+      </div>
+      <ul id="historyList" class="list history"></ul>
+      <p class="empty hidden" id="historyEmpty">Played songs show up here. Drag one by its handle to put it back in the queue.</p>
+    </section>
+
+    <!-- LIBRARY -->
+    <section class="tab-page" id="tab-library">
+      <div class="lib-top">
+        <div class="search">
+          <span class="search-ico" id="searchIco"></span>
+          <input id="searchInput" type="search" placeholder="Search this room's songs" autocomplete="off">
+        </div>
+        <button id="uploadBtn" class="btn primary"><span id="uploadIco"></span><span>Upload</span></button>
+        <input id="fileInput" type="file" multiple hidden accept="audio/*,.mp3,.m4a,.aac,.flac,.wav,.ogg,.oga,.opus,.webm">
+      </div>
+      <div class="lib-bar">
+        <span class="muted small" id="libCount"></span>
+        <div class="head-actions">
+          <select id="sortSelect" class="select" aria-label="Sort">
+            <option value="new">Recently added</option>
+            <option value="title">Title</option>
+            <option value="artist">Artist</option>
+          </select>
+          <button class="text-btn" id="shuffleAllBtn">Shuffle all</button>
+        </div>
+      </div>
+      <div id="uploads" class="uploads"></div>
+      <ul id="libList" class="list lib"></ul>
+      <div class="empty-lib hidden" id="libEmpty">
+        <h4>No songs yet</h4>
+        <p class="muted">Upload music files. Everyone in this room can play them, and they stay here until someone deletes them.</p>
+        <button class="btn primary" id="libEmptyUpload">Upload songs</button>
+      </div>
+      <p class="empty hidden" id="libNoMatch">No songs match that search.</p>
+      <div class="drop-overlay hidden" id="dropOverlay">Drop to upload</div>
+    </section>
+
+    <!-- TUNE -->
+    <section class="tab-page" id="tab-tune">
+      <div class="card sync-card">
+        <div class="sync-num"><span id="syncBig">–</span><small>ms</small></div>
+        <div class="sync-text">
+          <h4><span class="dot" id="syncDot"></span><span id="syncTitle">Syncing</span></h4>
+          <p class="muted small" id="syncSub">Measuring the clock.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h4>Manual tune</h4><button class="text-btn" id="offsetReset">Reset</button></div>
+        <div class="offset-value"><span id="offsetVal">0</span><small>ms</small></div>
+        <input type="range" id="offsetRange" min="-500" max="500" step="1" value="0" class="range" aria-label="Manual tune for this device">
+        <div class="range-labels"><span>Later</span><span>Sooner</span></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h4>Auto tune</h4><button class="btn small" id="tuneNowBtn">Tune now</button></div>
+        <label class="switch-row">
+          <span><b>After every song</b><small class="muted">Re-measures the clock and lines playback up again when a new song starts.</small></span>
+          <input type="checkbox" id="autoTuneToggle" class="switch">
+        </label>
+        <label class="switch-row">
+          <span><b>Speaker delay</b><small class="muted" id="latText">Makes up for the delay this device reports for its speaker.</small></span>
+          <input type="checkbox" id="autoLatToggle" class="switch">
+        </label>
+        <p class="muted small" id="lastTune"></p>
+      </div>
+
+      <div class="card">
+        <h4>Everyone</h4>
+        <ul class="sync-list" id="syncList"></ul>
+      </div>
+    </section>
+  </main>
+
+  <button id="listenBanner" class="listen-banner hidden">Tap to turn on sound on this device</button>
+
+  <!-- MINI PLAYER (tap to open full screen) -->
+  <div class="mini" id="mini" role="button" tabindex="0" aria-label="Open player">
+    <div class="mini-progress"><div class="mini-bar" id="miniBar"></div></div>
+    <div class="mini-row">
+      <div class="cover sm" id="miniCover"></div>
+      <div class="mini-text">
+        <div class="mini-title" id="miniTitle">Nothing playing</div>
+        <div class="mini-artist" id="miniArtist"></div>
+      </div>
+      <button class="icon-btn" id="prevBtn" aria-label="Previous"></button>
+      <button class="play-btn" id="playBtn" aria-label="Play"></button>
+      <button class="icon-btn" id="nextBtn" aria-label="Next"></button>
+    </div>
+  </div>
+</div>
+
+<!-- FULL SCREEN PLAYER -->
+<div class="np" id="np" aria-hidden="true" role="dialog" aria-label="Now playing">
+  <div class="np-bg" id="npBg"></div>
+  <header class="np-top">
+    <button class="icon-btn" id="npClose" aria-label="Close player" title="Close"></button>
+    <div class="np-ctx"><span class="label">Playing in room</span><b id="npRoom"></b></div>
+    <button class="icon-btn" id="npQueueBtn" aria-label="Open queue" title="Queue"></button>
+  </header>
+  <div class="np-body">
+    <div class="np-art" id="npArt"></div>
+    <div class="np-info">
+      <div class="np-meta">
+        <h2 id="npTitle">Nothing playing</h2>
+        <p id="npArtist"></p>
+      </div>
+      <div class="np-seek">
+        <input type="range" class="seek-range" id="npSeek" min="0" max="1" step="1" value="0" aria-label="Seek">
+        <div class="np-times"><span id="npCur">0:00</span><span id="npDur">0:00</span></div>
+      </div>
+      <div class="np-controls">
+        <button class="icon-btn" id="npShuffle" aria-label="Shuffle queue" title="Shuffle queue"></button>
+        <button class="icon-btn lg" id="npPrev" aria-label="Previous"></button>
+        <button class="play-btn xl" id="npPlay" aria-label="Play"></button>
+        <button class="icon-btn lg" id="npNext" aria-label="Next"></button>
+        <button class="icon-btn" id="npPeople" aria-label="People" title="People in this room"></button>
+      </div>
+      <div class="volume-row np-vol">
+        <button class="icon-btn sm mute-btn" aria-label="Mute" title="Mute"></button>
+        <input type="range" class="vol-range" min="0" max="100" step="1" value="100" aria-label="Volume on this device only" title="Volume on this device only">
+        <span class="vol-val"></span>
+        <span class="vol-note hidden">Use your phone's volume buttons</span>
+      </div>
+      <div class="np-next" id="npUpNext"></div>
+    </div>
+  </div>
+</div>
+
+<!-- people sheet -->
+<div class="sheet-backdrop hidden" id="sheetBackdrop"></div>
+<div class="sheet" id="sheet" aria-hidden="true">
+  <div class="sheet-grip"></div>
+  <div class="sheet-head">
+    <h3>In this room</h3>
+    <span class="muted small" id="sheetSummary"></span>
+  </div>
+  <ul class="people" id="peopleList"></ul>
+</div>
+
+<!-- confirm dialog -->
+<div class="dialog-backdrop hidden" id="dialog">
+  <div class="dialog">
+    <h4 id="dialogTitle"></h4>
+    <p class="muted" id="dialogText"></p>
+    <div class="dialog-actions">
+      <button class="btn" id="dialogCancel">Cancel</button>
+      <button class="btn danger" id="dialogOk">Delete</button>
+    </div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
