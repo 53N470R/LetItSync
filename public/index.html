@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>LetItSync</title>
   <meta name="description" content="Listen to music together, in sync, on every device.">
-  <meta name="theme-color" content="#0e0e0f" id="themeColor">
+  <meta name="theme-color" content="#0a0a0a" id="themeColor">
   <meta name="color-scheme" content="light dark">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
@@ -18,7 +18,11 @@
     // Apply the saved theme before first paint so there's no flash.
     try { const t = JSON.parse(localStorage.getItem('lis.theme')); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch {}
   </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/depth.css">
 </head>
 <body>
 
@@ -30,45 +34,57 @@
   <div class="home-wrap">
     <div class="brand">
       <img src="/icons/icon.svg" alt="" class="brand-logo">
-      <h1>LetItSync</h1>
+      <span class="brand-name">LetItSync</span>
     </div>
 
-    <label class="field">
-      <span>Your name</span>
-      <input id="nameInput" maxlength="24" autocomplete="nickname" placeholder="e.g. Manish">
-    </label>
-
-    <div class="seg" role="tablist">
-      <button class="seg-btn active" data-mode="join" role="tab">Join a room</button>
-      <button class="seg-btn" data-mode="create" role="tab">Create a room</button>
-    </div>
-
-    <div class="panel" id="joinPanel">
-      <label class="field">
-        <span>Room code</span>
-        <input id="joinCode" class="code-input" maxlength="5" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="•••••">
-      </label>
-      <button id="joinBtn" class="btn primary block">Join</button>
-    </div>
-
-    <div class="panel hidden" id="createPanel">
-      <div class="choice">
-        <label><input type="radio" name="codeKind" value="random" checked> Random code</label>
-        <label><input type="radio" name="codeKind" value="custom"> Pick my own</label>
+    <section class="join-card">
+      <div class="join-head">
+        <h1>Listen together, perfectly synced.</h1>
+        <p>Join with a name and room code, or create a new room.</p>
       </div>
-      <label class="field hidden" id="customField">
-        <span>5 letters or numbers</span>
-        <input id="customCode" class="code-input" maxlength="5" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="PARTY">
+
+      <div class="seg" role="tablist">
+        <button class="seg-btn active" data-mode="join" role="tab">Join room</button>
+        <button class="seg-btn" data-mode="create" role="tab">Create room</button>
+      </div>
+
+      <label class="field">
+        <span>Name</span>
+        <input id="nameInput" maxlength="24" autocomplete="nickname" placeholder="Enter your name">
       </label>
-      <button id="createBtn" class="btn primary block">Create</button>
-    </div>
 
-    <p id="homeError" class="error" role="alert"></p>
+      <div class="panel" id="joinPanel">
+        <label class="field">
+          <span>Code</span>
+          <input id="joinCode" class="code-input" maxlength="40" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="A7K9Q">
+        </label>
+        <button id="joinBtn" class="btn primary block"><span data-ico="login"></span>Join</button>
+      </div>
 
-    <div id="recentWrap" class="recent hidden">
-      <span class="label">Recent rooms</span>
+      <div class="panel hidden" id="createPanel">
+        <div class="choice">
+          <label><input type="radio" name="codeKind" value="random" checked> Random code</label>
+          <label><input type="radio" name="codeKind" value="custom"> Pick my own</label>
+        </div>
+        <label class="field hidden" id="customField">
+          <span>Code</span>
+          <input id="customCode" class="code-input" maxlength="40" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="PARTY">
+        </label>
+        <button id="createBtn" class="btn create block"><span data-ico="plus"></span>Create</button>
+      </div>
+
+      <p id="homeError" class="error" role="alert"></p>
+
+      <div class="join-note">
+        <span data-ico="door"></span>
+        <span>Codes are 3 to 12 characters in any language, and aren't case-sensitive.</span>
+      </div>
+    </section>
+
+    <section id="recentWrap" class="recent hidden">
+      <div class="recent-head"><span data-ico="clock"></span>Recent rooms</div>
       <ul id="recentList" class="recent-list"></ul>
-    </div>
+    </section>
   </div>
 </div>
 
@@ -100,14 +116,18 @@
   </div>
 
   <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="queue">Queue</button>
-    <button class="tab" data-tab="library">Library</button>
-    <button class="tab" data-tab="tune">Tune</button>
+    <button class="tab active" data-tab="queue"><span data-ico="list"></span>Queue</button>
+    <button class="tab" data-tab="library"><span data-ico="library"></span>Library</button>
+    <button class="tab" data-tab="tune"><span data-ico="sliders"></span>Tune</button>
   </nav>
 
   <main id="main">
     <!-- QUEUE -->
     <section class="tab-page active" id="tab-queue">
+      <div class="search queue-search">
+        <span class="search-ico" data-ico="search"></span>
+        <input id="queueSearch" type="search" placeholder="Search up next and recently played" autocomplete="off">
+      </div>
       <div id="nowCard" class="now-card"></div>
 
       <div class="section-head">
@@ -126,6 +146,7 @@
       </div>
       <ul id="historyList" class="list history"></ul>
       <p class="empty hidden" id="historyEmpty">Played songs show up here. Drag one by its handle to put it back in the queue.</p>
+      <p class="empty hidden" id="queueNoMatch">No songs in the queue or recently played match that search.</p>
     </section>
 
     <!-- LIBRARY -->
@@ -147,6 +168,7 @@
             <option value="artist">Artist</option>
           </select>
           <button class="text-btn" id="shuffleAllBtn">Shuffle all</button>
+          <button class="text-btn danger-text" id="deleteAllBtn">Delete all</button>
         </div>
       </div>
       <div id="uploads" class="uploads"></div>
@@ -163,7 +185,7 @@
     <!-- TUNE -->
     <section class="tab-page" id="tab-tune">
       <div class="card sync-card">
-        <div class="sync-num"><span id="syncBig">–</span><small>ms</small></div>
+        <div class="sync-num"><span id="syncBig">…</span><small>ms</small></div>
         <div class="sync-text">
           <h4><span class="dot" id="syncDot"></span><span id="syncTitle">Syncing</span></h4>
           <p class="muted small" id="syncSub">Measuring the clock.</p>
@@ -175,6 +197,13 @@
         <div class="offset-value"><span id="offsetVal">0</span><small>ms</small></div>
         <input type="range" id="offsetRange" min="-500" max="500" step="1" value="0" class="range" aria-label="Manual tune for this device">
         <div class="range-labels"><span>Later</span><span>Sooner</span></div>
+        <p class="chips-label">Starting point for what you're listening on</p>
+        <div class="chips" id="outPresets">
+          <button class="chip" data-offset="0" data-preset="wired"><span data-ico="headphones"></span>Phone / wired</button>
+          <button class="chip" data-offset="170" data-preset="bt"><span data-ico="bluetooth"></span>Bluetooth</button>
+          <button class="chip" data-offset="60" data-preset="btfast"><span data-ico="bluetooth"></span>Bluetooth low delay</button>
+        </div>
+        <p class="muted small chips-note">Bluetooth earphones play sound a moment late, so this phone starts a little earlier. Fine-tune with the slider until everyone sounds the same.</p>
       </div>
 
       <div class="card">
@@ -191,13 +220,20 @@
       </div>
 
       <div class="card">
+        <h4>Screen off</h4>
+        <label class="switch-row">
+          <span><b>Stay awake when paused</b><small class="muted">Keeps this phone listening while the room is paused with the screen off, so it resumes with everyone. Android then shows the song as playing in the notification. Turn off to show the real state, but a locked phone may miss the resume.</small></span>
+          <input type="checkbox" id="keepAwakeToggle" class="switch">
+        </label>
+      </div>
+
+      <div class="card">
         <h4>Everyone</h4>
         <ul class="sync-list" id="syncList"></ul>
       </div>
     </section>
   </main>
 
-  <button id="listenBanner" class="listen-banner hidden">Tap to turn on sound on this device</button>
 
   <!-- MINI PLAYER (tap to open full screen) -->
   <div class="mini" id="mini" role="button" tabindex="0" aria-label="Open player">

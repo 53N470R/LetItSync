@@ -8,8 +8,9 @@
  *  2. Timeline: the server says "position 0 of this song is heard at server time T".
  *     So where we *should* be right now = (serverNow − T) / 1000 + our tune offset.
  *  3. Lock: every 100 ms we compare the audio element's real position with that target.
- *     Small errors are removed by nudging playbackRate (±5 % max, inaudible), big ones by
- *     seeking. Seek/start latencies are learned per device so the jumps land on time.
+ *     Small errors are removed by nudging playbackRate (±10 % max), big ones by seeking.
+ *     Seek/start latencies are learned per device so the jumps land on time; readings are
+ *     only taken once the audio is really moving again after a jump, start or stall.
  */
 
 // ------------------------------------------------------------------ utils --
@@ -29,6 +30,9 @@ const fmt = (sec) => {
   sec = Number.isFinite(sec) && sec > 0 ? Math.floor(sec) : 0;
   return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 };
+// Recent sync events for the debug report (/api/rooms/<code>/debug). Not shown anywhere.
+const dbgEvents = [];
+const note = (type, v = null) => { dbgEvents.push([performance.now(), type, v]); if (dbgEvents.length > 20) dbgEvents.shift(); };
 const hue = (str) => { let h = 0; for (const ch of String(str)) h = (h * 31 + ch.codePointAt(0)) % 360; return h; };
 
 const svg = (d, fill = false) => fill
@@ -52,6 +56,7 @@ const I = {
   share: svg('<path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M12 3v12M7 8l5-5 5 5"/>'),
   people: svg('<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6 6 0 0 1 3.5 6"/>'),
   headphones: svg('<path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1v-6h3zM3 19a2 2 0 0 0 2 2h1v-6H3z"/>'),
+  bluetooth: svg('<path d="m7 7 10 10-5 4V3l5 4L7 17"/>'),
   chev: svg('<path d="m6 9 6 6 6-6"/>'),
   music: svg('<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>'),
   replay: svg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>'),
@@ -84,16 +89,17 @@ const S = {
   playback: { playing: false, startedAt: 0, pos: 0 },
   members: [],
   tab: store.get('tab', 'queue'),
-  search: '', sort: store.get('sort', 'new'), openSong: null,
-  seekDragging: false, queueDirty: false,
+  search: '', qsearch: '', sort: store.get('sort', 'new'), openSong: null,
+  seekDragging: false, queueDirty: false, loaded: false,
 };
 
 const currentSong = () => (S.current ? S.libMap.get(S.current.songId) : null);
-const mediaUrl = (s) => `/media/${S.code}/${s.file}`;
-const coverUrl = (s) => `/cover/${S.code}/${s.cover}`;
+const mediaUrl = (s) => `/media/${encodeURIComponent(S.code)}/${s.file}`;
+const coverUrl = (s) => `/cover/${encodeURIComponent(S.code)}/${s.cover}`;
 function coverHTML(s, cls = '') {
   if (s?.cover) return `<div class="cover ${cls}"><img src="${coverUrl(s)}" alt="" loading="lazy"></div>`;
-  const letter = (s?.title || '♪').trim().charAt(0).toUpperCase() || '♪';
+  if (!s) return `<div class="cover logo ${cls}"><img src="/icons/icon.svg" alt=""></div>`; // nothing playing: show the logo
+  const letter = (s.title || '').trim().charAt(0).toUpperCase();
   return `<div class="cover ${cls}" style="--h:${hue(s?.id || 'x')}">${esc(letter)}</div>`;
 }
 function roomPosition() { // the shared timeline position, without this device's tune offset
@@ -105,13 +111,20 @@ function roomPosition() { // the shared timeline position, without this device's
 
 // ------------------------------------------------------------------ clock --
 const Clock = {
-  offset: 0, rtt: null, samples: [], ready: false,
+  offset: 0, rtt: null, samples: [], ready: false, lastAt: 0, farSince: 0,
   now() { return performance.now() + this.offset; },
   ping() { if (S.ws?.readyState === 1) S.ws.send(JSON.stringify({ type: 'ping', t0: performance.now() })); },
   onPong(m) {
     const t1 = performance.now();
     const rtt = t1 - m.t0;
     if (!(rtt >= 0 && rtt < 5000)) return;
+    // No answer for a while: the phone slept or lost its connection, and its clock may have
+    // stood still meanwhile, so older samples no longer describe it. (Wall time, because
+    // performance.now() can pause while a phone sleeps.)
+    const wall = Date.now();
+    const woke = this.lastAt > 0 && wall - this.lastAt > 15000;
+    this.lastAt = wall;
+    if (woke) this.samples = [];
     this.samples.push({ rtt, off: m.t1 - (m.t0 + t1) / 2, at: t1 });
     this.samples = this.samples.filter((s) => s.at > t1 - 120000).slice(-80);
     const best = [...this.samples].sort((a, b) => a.rtt - b.rtt);
@@ -120,10 +133,20 @@ const Clock = {
     this.rtt = best[0].rtt;
     if (!this.ready) {
       this.offset = off;
-      if (this.samples.length >= 4) { this.ready = true; Player.tick(); }
+      if (this.samples.length >= 4) { this.ready = true; this.first = off; Player.tick(); }
     } else {
       const d = off - this.offset;
-      this.offset += Math.abs(d) > 40 ? d : d * 0.5; // big jumps (device slept) apply at once
+      if (Math.abs(d) <= 40) { this.farSince = 0; this.offset += d * 0.5; return; }
+      // A big change is real if the phone slept, or if it holds for 10 s. On a jumpy connection
+      // (ping swinging 80-600 ms) it's usually a passing spike, and following it would make
+      // the phone jump away from the right spot and back.
+      if (!this.farSince) this.farSince = wall;
+      if (woke || this.samples.length < 4 || wall - this.farSince > 10000) {
+        this.farSince = 0;
+        Player.errs = []; // the target moved, not the audio: start measuring afresh
+        note('clock', Math.round(off - this.offset));
+        this.offset = off;
+      }
     }
   },
   burst(n = 16, gap = 35) { for (let i = 0; i < n; i++) setTimeout(() => this.ping(), i * gap); },
@@ -142,6 +165,7 @@ function silentWavUrl() {
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 }
 const SILENT = silentWavUrl();
+const NOISY_FAR = 0.15; // s: a jumpy (Bluetooth) phone further off than this jumps back into place
 
 const Player = {
   a: new Audio(),
@@ -150,11 +174,20 @@ const Player = {
   manual: store.get('offset', 0),       // ms; + means this device plays further ahead
   autoLat: store.get('autoLat', true),
   autoTune: store.get('autoTune', true),
+  keepAwake: store.get('keepAwake', true), // see keepAlive()
   outLat: store.get('outLat', 0),       // ms, reported speaker/output delay
   seekLead: store.get('seekLead', 0.06), // learned: how late a seek lands (s)
   startLead: store.get('startLead', 0.04), // learned: how late play() starts sound (s)
-  songKey: null, errs: [], err: null, holdUntil: 0, lastSeek: 0,
+  songKey: null, errs: [], err: null, holdUntil: 0, lastSeek: 0, lastTry: 0, hold: false, unquietOnSeek: false,
   correcting: false, calib: null, startTimer: null, lastTune: null,
+  // Position readings on some phones (Android + Bluetooth especially) jump around by 100+ ms even
+  // though the sound itself is smooth. `noise` measures that; when it's high we average over a
+  // longer window and correct gently instead of chasing every jump.
+  noise: 0, tolerance: 0, lastRateChange: 0, cum: 0, lastTickAt: 0,
+  jumpFails: 0, // jumps in a row that didn't land; after two, the wait before the next one doubles
+  settleSince: 0, moves: [], // see settle()
+  early: null, parked: null, // start instant (song position) we started ahead of / parked at
+  stats: { jumps: 0, stalls: 0 }, // counted for the debug report only
   preloaded: new Set(), durSent: new Set(), errShown: new Set(),
 
   adj() { return (this.manual + (this.autoLat ? this.outLat : 0)) / 1000; },
@@ -170,15 +203,63 @@ const Player = {
   target(d) { return d.playing ? (Clock.now() - S.playback.startedAt) / 1000 + this.adj() : d.pos; },
   setTime(t) { try { this.a.currentTime = Math.max(0, t); } catch { /* not seekable yet */ } },
   setRate(r) { if (Math.abs(this.a.playbackRate - r) > 0.0004) this.a.playbackRate = r; },
+  // Gentle steering: speed moves in small steps and changes at most once per `minGap` ms, because
+  // every change can make some phones' audio hiccup.
+  steerRate(r, minGap = 1000, step = 0.005) {
+    const q = 1 + Math.round((r - 1) / step) * step;
+    if (Math.abs(this.a.playbackRate - q) < 0.001) return;
+    if (performance.now() - this.lastRateChange < minGap) return;
+    this.a.playbackRate = q;
+    this.lastRateChange = performance.now();
+  },
+  noisy() { return this.noise > 0.015; },
   clearStart() { clearTimeout(this.startTimer); this.startTimer = null; },
 
+  // A whisper, not silence: players at exactly 0 volume count as muted, and Android stops
+  // treating the browser as a music app. 1/10000 (-80 dB) can't be heard.
+  quiet(on) {
+    if (Vol.supported) this.a.volume = on ? 0.0001 : Vol.level;
+    else this.a.muted = on || Vol.muted;
+  },
+
+  // Screen off or app in the background: Android keeps a browser running only while it plays
+  // audio. If we paused, Android would put the app to sleep within seconds and it would miss
+  // "resume". So while the room is paused (or waiting to start) we keep playing, inaudibly,
+  // near the paused spot, and just turn the sound back up when the music is due.
+  keepAlive(d, pos) {
+    const a = this.a;
+    if (!this.hold) { this.hold = true; this.clearStart(); this.quiet(true); }
+    const park = d.playing ? Math.max(0, pos) : d.pos;
+    const dur = a.duration || d.song.duration || Infinity;
+    // Stay near the paused spot and never reach the end (that would count as the song ending).
+    if (!a.seeking && (a.currentTime < park - 1 || a.currentTime > park + 30 || a.currentTime > dur - 3)) {
+      this.setTime(Math.max(0, Math.min(park, dur - 6)));
+    }
+    if (a.paused) this.play(null);
+    this.setRate(1); this.err = null; this.errs = [];
+  },
+
+  endHold(pos, waiting) {
+    note('unhold', waiting ? 'paused' : 'play');
+    const a = this.a;
+    this.hold = false;
+    if (waiting) { a.pause(); this.quiet(false); return; } // back on screen while paused: really pause
+    // Music is due: jump to the exact spot, and bring the sound back once the jump has landed.
+    if (!a.paused) { this.setTime(pos + this.seekLead); this.lastSeek = performance.now(); }
+    if (a.seeking) this.unquietOnSeek = true; else this.quiet(false);
+    this.errs = []; this.holdUntil = performance.now() + 350;
+  },
+
   stop() {
+    if (this.hold) { this.hold = false; this.quiet(false); }
     this.clearStart();
     if (!this.a.paused) this.a.pause();
     this.err = null; this.errs = [];
   },
 
   load(d) {
+    note('load');
+    this.early = this.parked = null;
     this.clearStart();
     this.songKey = d.song.id;
     this.errs = []; this.err = null; this.calib = null; this.correcting = false;
@@ -188,11 +269,12 @@ const Player = {
   },
 
   play(calib) {
-    this.errs = []; this.calib = calib; this.correcting = false;
+    this.settle(); this.calib = calib; this.correcting = false;
     this.holdUntil = performance.now() + 350;
     this.setRate(1);
     const p = this.a.play();
-    if (p) p.then(() => this.setUnlocked(true)).catch((e) => { if (e.name === 'NotAllowedError') this.setUnlocked(false); });
+    // A refusal while in the background isn't "needs a tap"; we'll know for sure once visible.
+    if (p) p.then(() => this.setUnlocked(true)).catch((e) => { if (e.name === 'NotAllowedError' && !document.hidden) this.setUnlocked(false); });
   },
 
   fireStart() {
@@ -202,6 +284,8 @@ const Player = {
     const t = this.target(d) + this.startLead;
     if (t > d.start + 0.03) this.setTime(t); // timer fired late: jump to where we should be
     else if (Math.abs(a.currentTime - d.start) > 0.02) this.setTime(d.start);
+    note('start', Math.round((t - d.start) * 1000));
+    this.early = d.start; // started ahead of the shared instant on purpose: see tick()
     this.play(a.readyState >= 3 ? 'startLead' : null);
   },
 
@@ -213,8 +297,13 @@ const Player = {
     if (this.songKey !== d.song.id) this.load(d);
     if (!Clock.ready || a.readyState < 1) return;
 
+    const now = d.playing ? this.target(d) : d.pos;
+    const waiting = !d.playing || now < d.start; // paused, or before a shared (re)start instant
+    if (document.hidden && this.unlocked && waiting && this.keepAwake) { this.keepAlive(d, now); return; }
+    if (this.hold) this.endHold(now, waiting);
+
     if (!d.playing) {
-      this.clearStart();
+      this.clearStart(); this.early = this.parked = null;
       if (!a.paused) a.pause();
       if (!a.seeking && Math.abs(a.currentTime - d.pos) > 0.3) this.setTime(d.pos);
       this.setRate(1); this.err = null;
@@ -226,8 +315,13 @@ const Player = {
     if (pos >= dur - 0.03) return; // let it finish naturally
 
     if (pos < d.start) { // before the shared (re)start instant: park at the start point, then start precisely
+      // fireStart started the sound early, by as long as this phone takes to make it heard: let it
+      // run. Pausing it again here restarted it over and over until the shared instant.
+      if (this.early === d.start && !a.paused) { this.err = null; return; }
       if (!a.paused) a.pause();
-      if (!a.seeking && Math.abs(a.currentTime - d.start) > 0.02) this.setTime(d.start);
+      // Park with one seek. Some phones report a slightly different spot after it, and seeking
+      // again on every check turned into a storm of seeks (fireStart corrects the spot anyway).
+      if (!a.seeking && this.parked !== d.start && Math.abs(a.currentTime - d.start) > 0.02) { this.setTime(d.start); this.parked = d.start; }
       this.err = null; this.setRate(1);
       const wait = d.start - pos;
       if (this.unlocked && !this.startTimer && wait <= this.startLead + 0.3) {
@@ -237,48 +331,137 @@ const Player = {
     }
 
     if (a.paused) { // should be playing (joined mid-song, buffered, or was interrupted)
-      if (!this.unlocked || this.startTimer) return;
+      if (this.startTimer) return;
+      // Not allowed to play yet (page reopened without a tap): keep trying every few seconds.
+      // Installed apps and often-used sites are allowed to start sound on their own.
+      if (!this.unlocked) {
+        if (performance.now() - this.lastTry < 4000) return;
+        this.lastTry = performance.now();
+      }
       this.setTime(pos + this.seekLead + this.startLead);
+      note('resume', a.readyState);
       this.play('seekLead');
       this.lastSeek = performance.now();
       return;
     }
-    if (a.seeking || performance.now() < this.holdUntil) return;
+    // `cum` = how far our own speed changes have moved us so far. Readings are stored with that
+    // taken out, so old readings still describe the present and averaging doesn't lag behind.
+    const t = performance.now();
+    // The speed only changes here, so it held for the whole gap since the last check: count all of
+    // it (a cap here turned slow checks into fake errors). After a very long gap (the phone was
+    // frozen) the old readings are useless, so start measuring afresh.
+    const gap = this.lastTickAt ? (t - this.lastTickAt) / 1000 : 0;
+    if (gap > 3) this.errs = [];
+    else if (!a.paused) this.cum += (a.playbackRate - 1) * gap;
+    this.lastTickAt = t;
+    if (a.seeking || t < this.holdUntil) return;
+    if (!this.settled(t)) return;
 
     const e = a.currentTime - pos; // + = we are ahead of the room
-    this.errs.push(e);
-    if (this.errs.length > 7) this.errs.shift(); // median of ~0.7 s rejects clock jitter
+    this.errs.push(e - this.cum);
+    if (this.errs.length > 80) this.errs.shift(); // last ~8 s of readings
+
+    // How jumpy are this phone's readings? (median distance from the median, last ~2.5 s)
+    const recent = this.errs.slice(-25);
+    if (recent.length >= 8) {
+      const m = median(recent);
+      this.noise = median(recent.map((x) => Math.abs(x - m)));
+    }
+    const noisy = this.noisy();
+
     if (this.calib) {
-      if (this.errs.length < 3) return;
-      const em = median(this.errs);
-      if (Math.abs(em) < 0.4) { // learn how late seeks / starts land on this device
+      // Learn how late jumps / starts land on this phone. Jumpy (Bluetooth) readings need ~1.5 s
+      // to average out first; without this they never learned, so every jump landed equally
+      // far off and was followed by another one, again and again (heard as stutter).
+      if (this.errs.length < (noisy ? 15 : 3)) return;
+      const em = median(this.errs) + this.cum;
+      // Readings are taken once the sound really moves (see settle()), so they're trustworthy:
+      // learn nearly all of it in one go, even a second or more (Bluetooth phones land that far off).
+      if (Math.abs(em) < 3) {
         const k = this.calib;
-        this[k] = clamp(this[k] - clamp(em, -0.08, 0.08) * 0.6, 0, 0.5);
+        this[k] = clamp(this[k] - clamp(em, -1.5, 1.5) * 0.9, 0, 2.5);
         store.set(k, Math.round(this[k] * 10000) / 10000);
       }
+      // A jump that still landed far off would only be followed by another: wait a bit longer next time.
+      const missed = Math.abs(em) > (noisy ? NOISY_FAR : this.seekLead > 0.25 ? 0.3 : 0.12);
+      this.jumpFails = missed ? Math.min(this.jumpFails + 1, 2) : 0;
+      note(`land:${this.calib}`, Math.round(em * 1000));
       this.calib = null;
     }
-    const em = median(this.errs);
-    this.err = em;
 
-    if (Math.abs(em) > 0.12 && performance.now() - this.lastSeek > 1200) {
-      this.setRate(1);
-      this.setTime(pos + this.seekLead);
-      this.lastSeek = performance.now();
-      this.holdUntil = performance.now() + 400;
-      this.errs = []; this.calib = 'seekLead';
+    // Offset right now: clean phones average ~1 s of readings, jumpy (Bluetooth) phones ~8 s.
+    const win = noisy ? this.errs : this.errs.slice(-7);
+    const em = median(win) + this.cum;
+    this.err = em;
+    const ae = Math.abs(em);
+    const sinceJump = t - this.lastSeek;
+
+    if (noisy) {
+      // A bigger speed set in normal mode must not linger here, where speed changes are rare.
+      if (Math.abs(a.playbackRate - 1) > 0.011) { this.setRate(1); this.lastRateChange = 0; }
+      if (this.errs.length < 15) { this.steerRate(1); return; } // collect ~1.5 s before judging
+      // Readings arrive in chunks, so only ~1 in 3 is independent. Act only when the average is
+      // off by clearly more than its own uncertainty; never jump for a single bad reading.
+      const uncertainty = (this.noise * 1.25) / Math.sqrt(win.length / 3);
+      const act = Math.max(0.015, uncertainty * 3);
+      this.tolerance = act;
+      // Being together matters more than a smooth sound: jump whenever the average is clearly off,
+      // however jumpy the readings are (a limit that grew with them let 1-2 s errors stand).
+      const far = Math.max(NOISY_FAR, uncertainty * 3);
+      if (ae > far && sinceJump > (this.jumpFails >= 2 ? 5000 : 2500)) { this.jumpTo(pos); return; }
+      if (this.correcting ? ae < act / 2 : ae < act) { this.correcting = false; this.steerRate(1, 3000); }
+      else { this.correcting = true; this.steerRate(1 - clamp(em / 4, -0.01, 0.01), 3000, 0.0025); } // remove it over ~4 s
       return;
     }
-    const ae = Math.abs(em);
-    if (this.correcting ? ae < 0.002 : ae < 0.007) { this.correcting = false; this.setRate(1); }
-    else { this.correcting = true; this.setRate(1 - clamp(em * 0.6, -0.05, 0.05)); }
+
+    // A jump on a phone whose sound takes long to restart (Bluetooth: ~0.7 s of silence) costs
+    // more than it saves for small errors, so there only big ones jump and speed does the rest.
+    const jumpAt = this.seekLead > 0.25 ? 0.3 : 0.12;
+    if (ae > jumpAt && sinceJump > (this.jumpFails >= 2 ? 3000 : 1500) && this.errs.length >= 3) { this.jumpTo(pos); return; }
+    this.tolerance = 0.008;
+    if (this.correcting ? ae < 0.003 : ae < 0.008) { this.correcting = false; this.steerRate(1); }
+    else { this.correcting = true; this.steerRate(1 - clamp(em, -0.1, 0.1)); } // up to 10 %: 100 ms goes in ~1 s
+  },
+
+  // After a jump, a start or a stall, some phones (Bluetooth especially) hold the position still
+  // for half a second or so before the sound really moves. Readings from that pause look like
+  // the phone falling behind, and learning from them sent every next jump the wrong way. So
+  // measuring waits until the position has moved at normal speed for 0.4 s.
+  settle() { this.settleSince = performance.now(); this.moves = []; this.errs = []; },
+  settled(t) {
+    if (!this.settleSince) return true;
+    const a = this.a;
+    this.moves.push([t, a.currentTime]);
+    while (this.moves.length && t - this.moves[0][0] > 1500) this.moves.shift();
+    let old = null;
+    for (let i = this.moves.length - 1; i >= 0; i--) if (t - this.moves[i][0] >= 400) { old = this.moves[i]; break; }
+    const speed = old ? (a.currentTime - old[1]) / ((t - old[0]) / 1000) / a.playbackRate : 0;
+    const waited = t - this.settleSince;
+    if ((speed > 0.85 && speed < 1.25) || waited > 4000) { // never wait forever
+      this.settleSince = 0; this.moves = [];
+      note('settled', Math.round(waited));
+      return true;
+    }
+    return false;
+  },
+
+  jumpTo(pos) {
+    this.stats.jumps++; note('jump', this.err == null ? null : Math.round(this.err * 1000));
+    this.setRate(1);
+    this.setTime(pos + this.seekLead);
+    this.lastSeek = performance.now();
+    this.holdUntil = performance.now() + 500;
+    this.errs = []; this.calib = 'seekLead';
   },
 
   relock() { // used by "Tune now" and auto-tune: re-measure and snap onto the timeline
     this.errs = []; this.correcting = false;
     const d = this.desired();
     const t = d?.playing ? this.target(d) : 0;
-    if (d?.playing && !this.a.paused && !this.a.seeking && t > d.start && Math.abs(this.a.currentTime - t) > 0.025) {
+    // Not while the sound is still coming back after a start (its position stands still then), and
+    // on phones whose sound takes long to restart only for a big error: each seek there is silence.
+    const far = this.seekLead > 0.25 ? 0.3 : 0.025;
+    if (!this.noisy() && !this.settleSince && d?.playing && !this.a.paused && !this.a.seeking && t > d.start && Math.abs(this.a.currentTime - t) > far) {
       this.setRate(1);
       this.setTime(this.target(d) + this.seekLead);
       this.lastSeek = performance.now();
@@ -326,12 +509,20 @@ const Player = {
   listening() { return this.enabled && this.unlocked; },
 };
 
+if (store.get('ctrlVersion', 1) < 2) {
+  store.set('ctrlVersion', 2); store.set('fragile', false);
+  if (Player.seekLead > 0.3) { Player.seekLead = 0.06; store.set('seekLead', 0.06); }
+  if (Player.startLead > 0.3) { Player.startLead = 0.04; store.set('startLead', 0.04); }
+}
 Player.a.preload = 'auto';
 Player.a.setAttribute('playsinline', '');
 if ('preservesPitch' in Player.a) Player.a.preservesPitch = true;
 Player.a.addEventListener('ended', () => {
+  if (Player.hold) { Player.tick(); return; } // the inaudible keep-alive ran out, not the real song
   if (S.current && Player.songKey === S.current.songId) cmd('ended', { qid: S.current.qid });
 });
+// After returning from the inaudible keep-alive, the sound comes back once the jump has landed.
+Player.a.addEventListener('seeked', () => { if (Player.unquietOnSeek) { Player.unquietOnSeek = false; if (!Player.hold) Player.quiet(false); } });
 Player.a.addEventListener('loadedmetadata', () => {
   const s = currentSong();
   if (s && Player.songKey === s.id && !s.duration && Number.isFinite(Player.a.duration) && !Player.durSent.has(s.id)) {
@@ -340,8 +531,27 @@ Player.a.addEventListener('loadedmetadata', () => {
   }
   Player.tick();
 });
-Player.a.addEventListener('playing', () => { Player.holdUntil = performance.now() + 300; Player.errs = []; });
-Player.a.addEventListener('waiting', () => { Player.errs = []; });
+// With the screen off, timers barely run, so the next song must start from events alone.
+Player.a.addEventListener('canplay', () => Player.tick());
+// Playing audio reports its progress ~4 times a second even when timers are asleep.
+// In the background that's also our heartbeat: ping the clock, report status, and reconnect if
+// the connection dropped, because timers can be delayed by a minute or more there.
+let bgBeat = 0;
+Player.a.addEventListener('timeupdate', () => {
+  if (!document.hidden) return;
+  Player.tick();
+  const t = performance.now();
+  if (t - bgBeat < 2000) return;
+  bgBeat = t;
+  if (S.code && S.ws?.readyState === 3) connect();
+  Clock.ping(); sendStatus();
+});
+Player.a.addEventListener('seeking', () => Player.settle());
+Player.a.addEventListener('playing', () => { note('playing'); Player.holdUntil = performance.now() + 300; Player.errs = []; });
+Player.a.addEventListener('waiting', () => {
+  Player.stats.stalls++; note('stall');
+  Player.settle();
+});
 Player.a.addEventListener('error', () => {
   const s = currentSong();
   if (!s || Player.songKey !== s.id || Player.errShown.has(s.id)) return;
@@ -371,10 +581,14 @@ for (const ev of ['pointerup', 'click', 'keydown']) {
 }
 
 // ------------------------------------------------------------------ socket --
+// One id per open page: when this page reconnects, the server drops its old connection
+// instead of listing the same phone twice.
+const PAGE_ID = Math.random().toString(36).slice(2, 12);
+
 function connect() {
   clearTimeout(S.retryTimer);
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const q = new URLSearchParams({ room: S.code, name: S.name, cid, device: deviceName() });
+  const q = new URLSearchParams({ room: S.code, name: S.name, cid, sid: PAGE_ID, device: deviceName() });
   const ws = new WebSocket(`${proto}://${location.host}/ws?${q}`);
   S.ws = ws;
   ws.onopen = () => { S.connected = true; S.retry = 0; Clock.burst(12); renderConn(); sendStatus(); };
@@ -399,6 +613,7 @@ function onMessage(m) {
       break;
     }
     case 'library':
+      S.loaded = true;
       S.library = m.songs || [];
       S.libMap = new Map(S.library.map((s) => [s.id, s]));
       renderLibrary(); renderQueue(); renderMini();
@@ -409,7 +624,7 @@ function onMessage(m) {
       S.current = m.current || null; S.playback = m.playback || { playing: false, startedAt: 0, pos: 0 };
       if (S.current?.qid !== prevQid) onSongChange();
       renderLibrary(); // "Queued" tags and the playing marker depend on the queue
-      renderQueue(); renderMini(); updateMediaSession();
+      renderQueue(); renderMini(); renderMembers(); updateMediaSession();
       Player.tick();
       break;
     }
@@ -441,16 +656,42 @@ function sendStatus() {
     err: Player.err == null ? null : Math.round(Player.err * 10000) / 10,
     offset: Player.manual, lat: Player.autoLat ? Player.outLat : 0,
     rtt: Clock.rtt == null ? null : Math.round(Clock.rtt),
+    dbg: syncDebug(),
   }));
+}
+
+// Numbers for /api/rooms/<code>/debug, to see what a faraway phone's sync is doing. Not shown anywhere.
+function syncDebug() {
+  const a = Player.a; const d = Player.desired();
+  const ms = (s) => (s == null || !Number.isFinite(s) ? null : Math.round(s * 1000));
+  return {
+    ua: navigator.userAgent.slice(0, 160), hidden: document.hidden,
+    playing: !!d?.playing, paused: a.paused, ready: a.readyState, rate: a.playbackRate,
+    cur: ms(a.currentTime), target: d?.playing ? ms(Player.target(d)) : null, err: ms(Player.err),
+    noise: ms(Player.noise), noisy: Player.noisy(), tol: ms(Player.tolerance),
+    seekLead: ms(Player.seekLead), startLead: ms(Player.startLead), jumpFails: Player.jumpFails,
+    manual: Player.manual, autoLat: Player.autoLat, outLat: Player.outLat,
+    rtt: Clock.rtt == null ? null : Math.round(Clock.rtt), samples: Clock.samples.length, ...Player.stats,
+    raw: Player.errs.slice(-20).map((x) => Math.round((x + Player.cum) * 1000)), // last ~2 s of readings
+    ahead: a.buffered.length ? ms(a.buffered.end(a.buffered.length - 1) - a.currentTime) : null,
+    clk: Clock.first == null ? null : Math.round(Clock.offset - Clock.first),
+    rtts: Clock.samples.slice(-10).map((x) => Math.round(x.rtt)),
+    net: navigator.connection ? `${navigator.connection.effectiveType}/${navigator.connection.rtt}/${navigator.connection.downlink}` : null,
+    ev: dbgEvents.map(([t, type, v]) => [Math.round((performance.now() - t) / 100) / 10, type, v]),
+  };
 }
 setInterval(() => { Clock.ping(); sendStatus(); }, 2000);
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && S.code) {
+  if (!S.code) return;
+  if (document.visibilityState === 'visible') {
     if (S.ws?.readyState !== 1 && S.ws?.readyState !== 0) connect();
-    Clock.burst(8); Player.tick();
+    Clock.burst(8);
   }
+  Player.tick(); // going to the background while paused starts the inaudible keep-alive right away
 });
+// Mobile data drops and comes back often on the road: reconnect as soon as it's back.
+window.addEventListener('online', () => { if (S.code && S.ws?.readyState !== 1 && S.ws?.readyState !== 0) connect(); });
 
 
 // ------------------------------------------------------------ extra icons --
@@ -464,6 +705,11 @@ Object.assign(I, {
   chevUp: svg('<path d="m18 15-6-6-6 6"/>'),
   list: svg('<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>'),
   check: svg('<path d="M20 6 9 17l-5-5"/>'),
+  login: svg('<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/>'),
+  door: svg('<path d="M13 4h3a2 2 0 0 1 2 2v14M2 20h3M13 20h9M10 12v.01M13 4.56v16.16a.5.5 0 0 1-.63.49L6 19.8V5.46a1 1 0 0 1 .76-.97l5-1.25a1 1 0 0 1 1.24.97z"/>'),
+  clock: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  library: svg('<path d="m16 6 4 14M12 6v14M8 8v12M4 4v16"/>'),
+  sliders: svg('<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>'),
   more: svg('<circle cx="5" cy="12" r="1.2" fill="currentColor"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/><circle cx="19" cy="12" r="1.2" fill="currentColor"/>'),
   leave: svg('<path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4M10 16l-4-4 4-4M6 12h10"/>'),
 });
@@ -483,7 +729,7 @@ function renderTheme() {
     b.innerHTML = t === 'dark' ? I.sun : I.moon;
     b.title = t === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
   });
-  $('#themeColor').content = t === 'dark' ? '#0e0e0f' : '#f6f5f2';
+  $('#themeColor').content = t === 'dark' ? '#0a0a0a' : '#ffffff';
   paintPlayerColor();
 }
 $$('.theme-btn').forEach((b) => b.addEventListener('click', () => {
@@ -508,6 +754,7 @@ function applyVolume() {
   store.set('volume', Vol.level); store.set('muted', Vol.muted);
   renderVolume();
 }
+
 function renderVolume() {
   const pct = Math.round(Vol.level * 100);
   const off = Vol.muted || pct === 0;
@@ -543,10 +790,12 @@ function showScreen(id) {
 }
 function showHomeError(msg) { $('#homeError').textContent = msg || ''; }
 
-const sanitizeCode = (v) => v.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
-for (const inp of [$('#joinCode'), $('#customCode')]) {
-  inp.addEventListener('input', () => { const p = inp.selectionStart; inp.value = sanitizeCode(inp.value); inp.setSelectionRange(p, p); showHomeError(''); });
-}
+// Room codes: 3-12 characters, any language or symbol, not case sensitive (same rules as the server).
+const CODE_MIN = 3, CODE_MAX = 12;
+const sanitizeCode = (v) => String(v ?? '').normalize('NFKC').replace(/\p{C}/gu, '').replace(/\s+/g, ' ').trim().toUpperCase();
+const codeOk = (c) => { const n = [...c].length; return n >= CODE_MIN && n <= CODE_MAX; };
+const CODE_HELP = `Room codes are ${CODE_MIN} to ${CODE_MAX} characters.`;
+for (const inp of [$('#joinCode'), $('#customCode')]) inp.addEventListener('input', () => showHomeError(''));
 $('#nameInput').value = S.name;
 $('#nameInput').addEventListener('input', (e) => { S.name = e.target.value.trim().slice(0, 24); store.set('name', S.name); showHomeError(''); });
 
@@ -572,10 +821,10 @@ function needName() {
 async function joinRoom(code) {
   if (needName()) return;
   code = sanitizeCode(code);
-  if (code.length !== 5) { showHomeError('Room codes are 5 letters or numbers.'); return; }
+  if (!codeOk(code)) { showHomeError(CODE_HELP); return; }
   const btn = $('#joinBtn'); btn.disabled = true;
   try {
-    const r = await fetch(`/api/rooms/${code}`);
+    const r = await fetch(`/api/rooms/${encodeURIComponent(code)}`);
     if (r.status === 404) { showHomeError(`There's no room ${code}. Check the code, or create it.`); return; }
     if (!r.ok) throw new Error();
     enterRoom(code);
@@ -587,7 +836,7 @@ async function createRoom() {
   if (needName()) return;
   const custom = $('input[name=codeKind]:checked').value === 'custom';
   const code = custom ? sanitizeCode($('#customCode').value) : '';
-  if (custom && code.length !== 5) { showHomeError('Your code needs exactly 5 letters or numbers.'); return; }
+  if (custom && !codeOk(code)) { showHomeError(CODE_HELP); return; }
   const btn = $('#createBtn'); btn.disabled = true;
   try {
     const r = await fetch('/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
@@ -626,13 +875,13 @@ function renderRecent() {
     </li>`).join('');
   // Fill in each room's song count and who's in it right now.
   for (const c of recent) {
-    fetch(`/api/rooms/${c}`).then((r) => (r.ok ? r.json() : r.status === 404 ? null : Promise.reject())).then((j) => {
+    fetch(`/api/rooms/${encodeURIComponent(c)}`).then((r) => (r.ok ? r.json() : r.status === 404 ? null : Promise.reject())).then((j) => {
       roomInfo.set(c, j);
-      const el = $(`[data-meta="${c}"]`);
+      const el = $(`[data-meta="${CSS.escape(c)}"]`);
       if (!el) return;
       el.textContent = !j ? 'Room no longer exists'
         : `${j.songs} song${j.songs === 1 ? '' : 's'}${j.members ? ` · ${j.members} in the room now` : ''}`;
-      const del = $(`[data-delete="${c}"]`);
+      const del = $(`[data-delete="${CSS.escape(c)}"]`);
       if (del && !j) del.classList.add('hidden'); // nothing left to delete
     }).catch(() => {});
   }
@@ -657,7 +906,7 @@ async function deleteRoom(code) {
     'Delete room');
   if (!ok) return;
   try {
-    const r = await fetch(`/api/rooms/${code}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ by: S.name }) });
+    const r = await fetch(`/api/rooms/${encodeURIComponent(code)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ by: S.name }) });
     if (!r.ok && r.status !== 404) throw new Error((await r.json().catch(() => ({}))).error);
     forgetRoom(code);
     renderRecent();
@@ -677,16 +926,17 @@ $('#recentList').addEventListener('click', (e) => {
 
 function enterRoom(code) {
   S.code = code;
+  S.loaded = false;
   S.library = []; S.libMap = new Map(); S.queue = []; S.history = []; S.current = null; S.members = [];
   S.playback = { playing: false, startedAt: 0, pos: 0 }; S.openSong = null;
   store.set('recent', [code, ...store.get('recent', []).filter((c) => c !== code)].slice(0, 6));
-  history.replaceState(null, '', `/#/${code}`);
+  history.replaceState(null, '', `/#/${encodeURIComponent(code)}`);
   $('#roomCode').textContent = code;
   showHomeError('');
   showScreen('room');
   switchTab(S.tab);
-  renderAll();
-  connect();
+  connect(); // connect first: a drawing error must never stop the room from loading
+  try { renderAll(); } catch (e) { console.error('Render failed', e); }
 }
 
 function leaveRoom() {
@@ -713,6 +963,7 @@ function switchTab(t) {
   S.tab = t; store.set('tab', t);
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
   $$('.tab-page').forEach((p) => p.classList.toggle('active', p.id === `tab-${t}`));
+  $('.tabs').style.setProperty('--tab-i', TABS.indexOf(t)); // slides the underline across
   $('#main').scrollTop = 0;
   if (t === 'tune') renderTune();
 }
@@ -725,22 +976,33 @@ document.addEventListener('click', (e) => {
 // --------------------------------------------------------- shared controls --
 function togglePlay() {
   if (S.playback.playing) cmd('pause');
-  else if (S.current || S.queue.length) cmd('play');
+  else if (S.current || S.queue.length || S.history.length) cmd('play'); // empty queue: the room loops recently played
   else if (S.library.length) cmd('addMany', { songIds: S.library.map((s) => s.id), shuffle: true });
   else { closePlayer(); switchTab('library'); }
 }
 const playIcon = () => (S.playback.playing ? I.pause : I.play);
 
 // ------------------------------------------------------------ mini player --
+let miniKey = null; // which song the small artwork is showing, so it only flips on a real change
 function renderMini() {
   const s = currentSong();
   $('#miniCover').outerHTML = coverHTML(s, 'sm').replace('class="cover', 'id="miniCover" class="cover');
+  if (miniKey !== (s?.id || null)) {
+    miniKey = s?.id || null;
+    const c = $('#miniCover');
+    c.classList.add('swap');
+    // Drop the class again, or it would block the "breathing" animation afterwards.
+    setTimeout(() => c.classList.remove('swap'), 600);
+  }
   $('#miniTitle').textContent = s ? s.title : 'Nothing playing';
   $('#miniArtist').textContent = s ? (s.artist || 'Unknown artist')
     : S.queue.length ? `${S.queue.length} song${S.queue.length === 1 ? '' : 's'} queued. Press play.`
       : S.library.length ? 'Pick a song in the Library' : 'Upload songs in the Library';
   $('#playBtn').innerHTML = playIcon();
   $('#playBtn').setAttribute('aria-label', S.playback.playing ? 'Pause' : 'Play');
+  document.body.classList.toggle('playing', S.playback.playing); // lets effects key off playback
+  $('#mini').classList.toggle('playing', S.playback.playing); // artwork breathes while playing
+  $('#np').classList.toggle('playing', S.playback.playing);
   renderListenBanner();
   renderPlayer();
 }
@@ -752,11 +1014,9 @@ $('#nextBtn').addEventListener('click', (e) => { e.stopPropagation(); cmd('next'
 $('#mini').addEventListener('click', () => openPlayer());
 $('#mini').addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) openPlayer(); });
 
-function renderListenBanner() {
-  const show = !!S.code && Player.enabled && !Player.unlocked && !!S.current;
-  $('#listenBanner').classList.toggle('hidden', !show);
-}
-$('#listenBanner').addEventListener('click', () => Player.unlock());
+// No "tap to turn on sound" banner: the player keeps trying on its own, and any tap anywhere
+// in the room also turns sound on.
+function renderListenBanner() {}
 
 // ---------------------------------------------------- full-screen player --
 const NP = { open: false, artKey: null, colorKey: null, hsl: null, seeking: false };
@@ -814,19 +1074,21 @@ function renderPlayer() {
   if (!S.code) return;
   const s = currentSong();
   $('#npRoom').textContent = S.code;
-  const artKey = s ? `${s.id}` : '';
+  const artKey = s ? `${s.id}:${s.cover || ''}` : ''; // cover may arrive later (found online)
   if (NP.artKey !== artKey) {
     NP.artKey = artKey;
     const art = $('#npArt');
+    art.classList.toggle('logo', !s);
     if (s?.cover) { art.innerHTML = `<img src="${coverUrl(s)}" alt="">`; art.style.removeProperty('--h'); }
-    else { art.textContent = s ? (s.title.trim().charAt(0).toUpperCase() || '♪') : '♪'; art.style.setProperty('--h', hue(s?.id || 'x')); }
+    else if (!s) { art.innerHTML = '<img src="/icons/icon.svg" alt="">'; }
+    else { art.textContent = s.title.trim().charAt(0).toUpperCase(); art.style.setProperty('--h', hue(s.id)); }
   }
   $('#npTitle').textContent = s ? s.title : 'Nothing playing';
   $('#npArtist').textContent = s ? [s.artist || 'Unknown artist', s.album].filter(Boolean).join(' · ')
     : S.queue.length ? 'Press play to start the queue' : 'Add songs from the Library';
   $('#npPlay').innerHTML = playIcon();
   $('#npPlay').setAttribute('aria-label', S.playback.playing ? 'Pause' : 'Play');
-  $('#npNext').disabled = !S.current && !S.queue.length;
+  $('#npNext').disabled = !S.current && !S.queue.length && !S.history.length;
   $('#npPrev').disabled = !S.current && !S.history.length;
   $('#npShuffle').disabled = S.queue.length < 2;
   npSeek.max = Math.max(1, Math.floor(s?.duration || 0));
@@ -850,7 +1112,7 @@ function rgbToHsl(r, g, b) {
   return [Math.round(h * 60), sat * 100, l * 100];
 }
 function updatePlayerColor(s) {
-  const key = s ? `${s.id}` : '';
+  const key = s ? `${s.id}:${s.cover || ''}` : '';
   if (NP.colorKey === key) return;
   NP.colorKey = key;
   NP.hsl = s ? [hue(s.id), 28, 32] : null;
@@ -887,9 +1149,17 @@ function paintPlayerColor() {
 }
 
 // ------------------------------------------------------------------ queue --
+const skelRows = (n) => Array.from({ length: n }, () => `<li class="row skel"><div class="cover sm"></div><div class="txt"><span class="sk w1"></span><span class="sk w2"></span></div></li>`).join('');
+
 function renderQueue() {
   if (!S.code) return;
   if (Drag.active) { S.queueDirty = true; return; }
+  if (!S.loaded) {
+    $('#nowCard').innerHTML = `<div class="cover md skel"></div><div class="info skel"><span class="sk w2"></span><span class="sk w3"></span><span class="sk w1"></span></div>`;
+    $('#queueList').innerHTML = skelRows(3); $('#historyList').innerHTML = '';
+    $$('#queueEmpty, #historyEmpty').forEach((el) => el.classList.add('hidden'));
+    return;
+  }
   S.queueDirty = false;
 
   const s = currentSong();
@@ -907,12 +1177,17 @@ function renderQueue() {
       : S.library.length ? 'Pick a song in the <a href="#" data-goto="library">Library</a>, or press play to shuffle everything.'
         : 'Upload songs in the <a href="#" data-goto="library">Library</a> and they’ll be queued here.'}</div>`;
 
-  $('#queueCount').textContent = S.queue.length ? S.queue.length : '';
+  // Search box: filter Up next and Recently played. Dragging is off while filtered (positions would be wrong).
+  const qTerms = S.qsearch.toLowerCase().split(/\s+/).filter(Boolean);
+  const qMatch = (song) => !qTerms.length || qTerms.every((t) => `${song.title} ${song.artist} ${song.album}`.toLowerCase().includes(t));
+  const shownQueue = S.queue.filter((q) => { const s = S.libMap.get(q.songId); return s && qMatch(s); });
+  $('#tab-queue').classList.toggle('searching', qTerms.length > 0);
+  $('#queueCount').textContent = qTerms.length ? `${shownQueue.length} of ${S.queue.length}` : (S.queue.length ? S.queue.length : '');
   $('#shuffleBtn').innerHTML = `${I.shuffle} Shuffle`;
   $('#shuffleBtn').disabled = S.queue.length < 2;
   $('#clearQueueBtn').classList.toggle('hidden', !S.queue.length);
-  $('#queueEmpty').classList.toggle('hidden', S.queue.length > 0);
-  $('#queueList').innerHTML = S.queue.map((q) => {
+  $('#queueEmpty').classList.toggle('hidden', S.queue.length > 0 || qTerms.length > 0);
+  $('#queueList').innerHTML = shownQueue.map((q) => {
     const song = S.libMap.get(q.songId);
     if (!song) return '';
     return `<li class="row" data-qid="${esc(q.qid)}">
@@ -924,8 +1199,9 @@ function renderQueue() {
     </li>`;
   }).join('');
 
-  const hist = [...S.history].reverse();
-  $('#historyEmpty').classList.toggle('hidden', hist.length > 0);
+  const hist = [...S.history].reverse().filter((q) => { const s = S.libMap.get(q.songId); return s && qMatch(s); });
+  $('#historyEmpty').classList.toggle('hidden', hist.length > 0 || qTerms.length > 0);
+  $('#queueNoMatch').classList.toggle('hidden', !(qTerms.length && !shownQueue.length && !hist.length));
   $('#clearHistoryBtn').classList.toggle('hidden', !hist.length);
   $('#historyList').innerHTML = hist.map((q) => {
     const song = S.libMap.get(q.songId);
@@ -941,6 +1217,8 @@ function renderQueue() {
     </li>`;
   }).join('');
 }
+
+$('#queueSearch').addEventListener('input', (e) => { S.qsearch = e.target.value.trim(); renderQueue(); });
 
 $('#nowCard').addEventListener('click', (e) => { if (!e.target.closest('a') && S.current) openPlayer(); });
 
@@ -966,6 +1244,14 @@ $('#historyList').addEventListener('click', (e) => {
   if (b.dataset.act === 'histAdd' && cmd('fromHistory', { qid })) toast(`“${title}” added to the queue`);
 });
 $('#shuffleBtn').addEventListener('click', () => cmd('shuffle'));
+$('#deleteAllBtn').addEventListener('click', async () => {
+  const ids = S.library.map((s) => s.id);
+  if (!ids.length) return;
+  const n = `${ids.length} song${ids.length === 1 ? '' : 's'}`;
+  if (await confirmDialog(`Delete all ${n}?`,
+    `This permanently deletes every song in this room's Library, queue and recently played, for everyone. This can't be undone.`,
+    'Delete all')) cmd('removeAll', { songIds: ids });
+});
 $('#clearQueueBtn').addEventListener('click', async () => {
   if (await confirmDialog('Clear the queue?', 'Removes every upcoming song for everyone. The songs stay in the Library.', 'Clear')) cmd('clearQueue');
 });
@@ -1094,6 +1380,12 @@ function filteredLibrary() {
 
 function renderLibrary() {
   if (!S.code) return;
+  if (!S.loaded) {
+    $('#libList').innerHTML = skelRows(6);
+    $$('#libEmpty, #libNoMatch').forEach((el) => el.classList.add('hidden'));
+    $('#libCount').textContent = 'Loading songs…';
+    return;
+  }
   const list = filteredLibrary();
   const playingId = S.current?.songId;
   const queued = new Set(S.queue.map((q) => q.songId));
@@ -1102,6 +1394,8 @@ function renderLibrary() {
   $('#libNoMatch').classList.toggle('hidden', !(S.library.length && !list.length));
   $('#shuffleAllBtn').disabled = !list.length;
   $('#shuffleAllBtn').innerHTML = `${I.shuffle} ${S.search ? 'Shuffle results' : 'Shuffle all'}`;
+  $('#deleteAllBtn').classList.toggle('hidden', !S.library.length);
+  $('#deleteAllBtn').innerHTML = `${I.trash} Delete all`;
   $('#libList').innerHTML = list.map((s) => {
     const playing = s.id === playingId;
     const inQ = queued.has(s.id);
@@ -1201,7 +1495,7 @@ function uploadOne(code, file) {
     fd.append('by', S.name);
     fd.append('files', file, file.name);
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/rooms/${code}/upload`);
+    xhr.open('POST', `/api/rooms/${encodeURIComponent(code)}/upload`);
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) bar.style.width = `${(e.loaded / e.total) * 100}%`; };
     xhr.onload = () => {
       let j = {}; try { j = JSON.parse(xhr.responseText); } catch { /* ignore */ }
@@ -1245,16 +1539,55 @@ function renderOffset() {
   $('#offsetVal').textContent = `${v > 0 ? '+' : ''}${v}`;
   if (Number(range.value) !== v) range.value = v;
   setFill(range);
+  renderPresets();
 }
 range.addEventListener('input', () => setManual(Number(range.value)));
 $('#offsetReset').addEventListener('click', () => setManual(0));
+
+// Starting points for common setups. Bluetooth earphones play sound late, so this phone
+// starts that much earlier. It only moves the same manual slider: the sync itself is untouched.
+const PRESET_KEY = 'outPreset';
+function renderPresets() {
+  const cur = store.get(PRESET_KEY, '');
+  $$('#outPresets .chip').forEach((c) => {
+    c.classList.toggle('on', c.dataset.preset === cur && Number(c.dataset.offset) === Player.manual);
+  });
+}
+// Phones sometimes swallow the click on small buttons, so the tap itself is handled too.
+let presetAt = 0;
+function pickPreset(c) {
+  if (!c || performance.now() - presetAt < 400) return; // one tap, one change
+  presetAt = performance.now();
+  const ms = Number(c.dataset.offset);
+  store.set(PRESET_KEY, c.dataset.preset);
+  setManual(ms);
+  toast(`Starting point: ${c.textContent.trim()} (${ms > 0 ? '+' : ''}${ms} ms)`);
+}
+$('#outPresets').addEventListener('click', (e) => pickPreset(e.target.closest('.chip')));
+let tapFrom = null;
+$('#outPresets').addEventListener('touchstart', (e) => {
+  const t = e.changedTouches[0];
+  tapFrom = { x: t.clientX, y: t.clientY };
+}, { passive: true });
+$('#outPresets').addEventListener('touchend', (e) => {
+  const c = e.target.closest('.chip');
+  const t = e.changedTouches[0];
+  // A finger that travelled was scrolling the page, not choosing.
+  if (!c || !tapFrom || Math.hypot(t.clientX - tapFrom.x, t.clientY - tapFrom.y) > 12) return;
+  e.preventDefault(); // also stops the browser's slower follow-up click
+  pickPreset(c);
+}, { passive: false });
 
 const autoTuneT = $('#autoTuneToggle'); const autoLatT = $('#autoLatToggle');
 autoTuneT.checked = Player.autoTune;
 autoLatT.checked = Player.autoLat;
 autoTuneT.addEventListener('change', () => { Player.autoTune = autoTuneT.checked; store.set('autoTune', Player.autoTune); });
+const keepAwakeT = $('#keepAwakeToggle');
+keepAwakeT.checked = Player.keepAwake;
+keepAwakeT.addEventListener('change', () => { Player.keepAwake = keepAwakeT.checked; store.set('keepAwake', Player.keepAwake); });
 autoLatT.addEventListener('change', () => { Player.autoLat = autoLatT.checked; store.set('autoLat', Player.autoLat); Player.errs = []; sendStatus(); renderTune(); });
 $('#tuneNowBtn').addEventListener('click', () => {
+  // Re-test from scratch: leave steady mode; it comes back by itself if this phone still stutters.
   measureLatency();
   Clock.burst(24, 30);
   const btn = $('#tuneNowBtn'); btn.disabled = true; btn.textContent = 'Tuning…';
@@ -1274,7 +1607,7 @@ function renderTune() {
   renderOffset();
   const errMs = Player.err == null ? null : Player.err * 1000;
   const p = Clock.precision();
-  let big = '–'; let title; let sub; let cls = 'dim';
+  let big = '…'; let title; let sub; let cls = 'dim';
   if (!Player.unlocked) { title = 'Sound is off'; sub = 'Tap anywhere once so your browser allows this device to play sound.'; }
   else if (!Clock.ready) { title = 'Syncing'; sub = 'Measuring the clock…'; }
   else if (!S.playback.playing || errMs == null) {
@@ -1283,12 +1616,15 @@ function renderTune() {
     sub = `Clock matched to within ${Math.max(1, Math.round(p))} ms. Playback lines up as soon as music plays.`;
   } else {
     big = `${Math.round(Math.abs(errMs))}`;
-    cls = errClass(errMs);
+    cls = Player.noisy() ? errClass(Math.max(0, Math.abs(errMs) - Player.tolerance * 1000)) : errClass(errMs);
     title = cls === 'good' ? 'In sync' : cls === 'ok' ? 'Nearly in sync' : 'Catching up';
     sub = Math.abs(errMs) < 1 ? 'Right on the room’s timing.' : `${Math.round(Math.abs(errMs))} ms ${errMs > 0 ? 'ahead of' : 'behind'} the room’s timing.`;
+    if (Player.noisy()) sub += ' This phone’s timing readings are jumpy (common with Bluetooth), so it corrects gently instead of jumping.';
   }
   $('#syncDot').className = `dot ${{ good: 'good', ok: 'ok-c', bad: 'bad-c', dim: '' }[cls]}`;
-  $('#syncBig').textContent = big;
+  const bigEl = $('#syncBig');
+  if (bigEl.textContent !== big) { bigEl.textContent = big; bigEl.classList.remove('pop'); void bigEl.offsetWidth; bigEl.classList.add('pop'); }
+  $('.sync-num').classList.toggle('hidden', big === '…'); // no number yet: show only the status text
   $('#syncTitle').textContent = title;
   $('#syncSub').textContent = sub;
 
@@ -1298,29 +1634,49 @@ function renderTune() {
   $('#lastTune').textContent = Player.lastTune ? `Last tuned at ${new Date(Player.lastTune).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : '';
 
   $('#syncList').innerHTML = S.members.length ? S.members.map((m) => {
-    const c = m.listening ? errClass(m.err) : 'dim';
+    const c = hears(m) ? errClass(m.err) : 'dim';
     return `<li><span class="name">${esc(m.name)}${m.id === S.you ? ' (you)' : ''} <span>· ${esc(m.device)}</span></span>
-      <span class="ms ${c}-t">${!m.listening ? 'sound off' : m.err == null ? '–' : `${Math.round(Math.abs(m.err))} ms`}</span></li>`;
+      <span class="ms ${c}-t">${!hears(m) ? 'sound off' : m.err == null ? 'measuring' : `${Math.round(Math.abs(m.err))} ms`}</span></li>`;
   }).join('') : '<li class="muted">Nobody here yet.</li>';
 }
 
 // ---------------------------------------------------------------- members --
+// Whether a person can hear the music. Your own line comes from this device directly, so it
+// is right away instead of one server update later.
+const hears = (m) => (m.id === S.you ? Player.listening() : m.listening);
+
 function renderConn() {
   $('#connDot').className = `dot ${S.connected ? 'ok' : 'bad'}`;
   $('#statusBtn').title = S.connected ? 'People in this room' : 'Reconnecting…';
 }
 function renderMembers() {
-  const listening = S.members.filter((m) => m.listening).length;
+  const listening = S.members.filter(hears).length;
   $('#memberCount').textContent = S.members.length;
   $('#listenCount').innerHTML = `${I.headphones}${listening}`;
   $('#statusBtn').setAttribute('aria-label', `${S.members.length} in room, ${listening} listening`);
-  $('#sheetSummary').textContent = `${S.members.length} here · ${listening} listening`;
-  $('#peopleList').innerHTML = [...S.members].sort((a, b) => (b.id === S.you) - (a.id === S.you) || a.joinedAt - b.joinedAt).map((m) => {
-    const errTxt = m.listening && m.err != null ? ` · ${Math.round(Math.abs(m.err))} ms off` : '';
+  // What each person's line says, in the order that matters: can they hear it, are they
+  // together with everyone else, and is their signal holding up.
+  const state = (m) => {
+    if (!hears(m)) return { cls: 'dim-t', text: m.id === S.you ? 'Tap the screen once to turn sound on' : 'No sound on their device' };
+    if (!S.playback.playing) return { cls: 'good-t', text: 'Ready' };
+    if (m.err == null) return { cls: 'dim-t', text: 'Lining up…' };
+    const ms = Math.round(Math.abs(m.err));
+    if (ms < 15) return { cls: 'good-t', text: 'In sync', rank: 0 };
+    if (ms < 40) return { cls: 'ok-t', text: `${ms} ms out`, rank: 1 };
+    return { cls: 'bad-t', text: `Catching up · ${ms} ms`, rank: 2 };
+  };
+  const inSync = S.members.filter((m) => hears(m) && m.err != null && Math.abs(m.err) < 15).length;
+  $('#sheetSummary').textContent = !S.playback.playing ? (listening ? 'Nothing playing' : 'Nobody has sound on')
+    : listening ? `${inSync} of ${listening} in sync` : 'Nobody has sound on';
+  // You stay first; after that, whoever needs attention comes before everyone who is fine.
+  const order = (m) => (m.id === S.you ? -100 : !hears(m) ? -3 : -(state(m).rank ?? 0));
+  $('#peopleList').innerHTML = [...S.members].sort((a, b) => order(a) - order(b) || a.joinedAt - b.joinedAt).map((m) => {
+    const st = state(m);
+    const weak = hears(m) && m.rtt != null && m.rtt > 400 ? ' · weak signal' : '';
     return `<li>
       <div class="avatar" style="--h:${hue(m.name)}">${esc(m.name.charAt(0).toUpperCase())}</div>
-      <div class="who"><b>${esc(m.name)}${m.id === S.you ? ' (you)' : ''}</b><span>${esc(m.device || 'Device')}${errTxt}</span></div>
-      <span class="badge ${m.listening ? 'on' : ''}">${m.listening ? `${I.headphones} Listening` : 'Sound off'}</span>
+      <div class="who"><b>${esc(m.name)}${m.id === S.you ? ' (you)' : ''}</b><span class="${st.cls}">${esc(st.text)}${weak}</span></div>
+      <span class="badge ${hears(m) ? 'on' : ''}">${hears(m) ? `${I.headphones} Listening` : 'Sound off'}</span>
     </li>`;
   }).join('');
 }
@@ -1338,9 +1694,45 @@ function closeSheet() {
 $('#statusBtn').addEventListener('click', openSheet);
 $('#sheetBackdrop').addEventListener('click', closeSheet);
 
+// Drag the sheet by its handle (or header): it follows the finger and closes when pulled
+// down far enough or flicked; otherwise it springs back.
+(() => {
+  const sheet = $('#sheet'); const backdrop = $('#sheetBackdrop');
+  let y0 = null; let dy = 0; let t0 = 0;
+  sheet.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest('.sheet-grip, .sheet-head')) return;
+    y0 = e.clientY; dy = 0; t0 = performance.now();
+    sheet.style.transition = 'none';
+    try { sheet.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+  });
+  sheet.addEventListener('pointermove', (e) => {
+    if (y0 == null) return;
+    const raw = e.clientY - y0;
+    dy = raw > 0 ? raw : raw / 6; // a little give upwards, full follow downwards
+    sheet.style.transform = `translateY(${dy}px)`;
+    backdrop.style.opacity = String(Math.max(0.15, 1 - Math.max(0, dy) / 350));
+  });
+  const end = () => {
+    if (y0 == null) return;
+    const flick = dy > 30 && dy / Math.max(1, performance.now() - t0) > 0.6;
+    y0 = null;
+    sheet.style.transition = '';
+    backdrop.style.opacity = '';
+    if (dy > 110 || flick) {
+      sheet.style.transform = 'translateY(105%)'; // keep sliding down from where it is
+      closeSheet();
+      setTimeout(() => { sheet.style.transform = ''; }, 320);
+    } else {
+      sheet.style.transform = ''; // spring back up
+    }
+  };
+  sheet.addEventListener('pointerup', end);
+  sheet.addEventListener('pointercancel', end);
+})();
+
 // ----------------------------------------------------------------- share --
 $('#codeBtn').addEventListener('click', async () => {
-  const url = `${location.origin}/r/${S.code}`;
+  const url = `${location.origin}/r/${encodeURIComponent(S.code)}`;
   const text = `Join my LetItSync room: ${S.code}`;
   if (navigator.share) { try { await navigator.share({ title: 'LetItSync', text, url }); return; } catch (e) { if (e.name === 'AbortError') return; } }
   try { await navigator.clipboard.writeText(`${text}\n${url}`); toast('Invite link copied'); }
@@ -1353,14 +1745,24 @@ function updateMediaSession() {
   const s = currentSong();
   try {
     navigator.mediaSession.metadata = s ? new MediaMetadata({
-      title: s.title, artist: s.artist || '', album: s.album || `LetItSync · ${S.code}`,
+      // While the room is paused a phone in the background keeps playing inaudibly (see keepAlive),
+      // so Chrome's notification icon still says "playing". The text tells the truth instead.
+      title: S.playback.playing ? s.title : `⏸ Paused · ${s.title}`, artist: s.artist || '',
+      album: s.album || `LetItSync · ${S.code}`,
       artwork: s.cover ? [{ src: coverUrl(s), sizes: '512x512' }] : [{ src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' }],
     }) : null;
     navigator.mediaSession.playbackState = s ? (S.playback.playing ? 'playing' : 'paused') : 'none';
   } catch { /* ignore */ }
 }
 if ('mediaSession' in navigator) {
-  const h = { play: () => cmd('play'), pause: () => cmd('pause'), nexttrack: () => cmd('next'), previoustrack: () => cmd('prev'),
+  // Chrome shows ⏸ whenever this phone is playing, which includes the inaudible keep-alive
+  // during a room pause. So both buttons mean "switch it": ⏸ on a paused room resumes it. A ▶
+  // while the room is already playing means this phone is silent, so it just turns sound on
+  // (a notification tap counts as a tap, so the browser allows it).
+  const h = {
+    play: () => { if (S.playback.playing) { Player.unlock(); Player.tick(); } else togglePlay(); },
+    pause: () => togglePlay(),
+    nexttrack: () => cmd('next'), previoustrack: () => cmd('prev'),
     seekto: (d) => cmd('seek', { pos: d.seekTime }) };
   for (const [k, fn] of Object.entries(h)) { try { navigator.mediaSession.setActionHandler(k, fn); } catch { /* unsupported */ } }
 }
@@ -1407,9 +1809,12 @@ setInterval(() => {
   tickProgress();
   const s = currentSong();
   const pos = roomPosition();
-  // Warm the cache with the next song so the switch is instant on every device.
+  // Warm the cache with the next song so the switch is instant on every device. On a slow
+  // connection it waits until the current song is fully downloaded, so the two don't compete.
   const nxt = S.queue[0] && S.libMap.get(S.queue[0].songId);
-  if (nxt && S.playback.playing && pos > 3 && !Player.preloaded.has(nxt.id)) {
+  const b = Player.a.buffered;
+  const haveAll = Player.songKey === s?.id && b.length > 0 && b.end(b.length - 1) >= (Player.a.duration || Infinity) - 1;
+  if (nxt && S.playback.playing && (pos > 20 || (pos > 3 && haveAll)) && !Player.preloaded.has(nxt.id)) {
     Player.preloaded.add(nxt.id);
     fetch(mediaUrl(nxt)).then((r) => r.arrayBuffer()).catch(() => Player.preloaded.delete(nxt.id));
   }
@@ -1421,6 +1826,7 @@ setInterval(() => {
 
 // -------------------------------------------------------------------- boot --
 $('#leaveBtn').innerHTML = I.back;
+$$('[data-ico]').forEach((el) => { el.innerHTML = I[el.dataset.ico] || ''; el.classList.add('ico'); });
 $('#shareIco').innerHTML = I.share;
 renderTheme();
 applyVolume();
@@ -1429,14 +1835,61 @@ renderRecent();
 
 (function boot() {
   const params = new URLSearchParams(location.search);
-  const fromHash = sanitizeCode(location.hash.replace(/^#\/?/, ''));
+  let hash = location.hash.replace(/^#\/?/, '');
+  try { hash = decodeURIComponent(hash); } catch { /* keep it as typed */ }
+  const fromHash = sanitizeCode(hash);
   const invite = sanitizeCode(params.get('room') || '');
-  if (fromHash.length === 5 && S.name) { joinRoom(fromHash); return; }
-  if (invite.length === 5 || fromHash.length === 5) {
-    $('#joinCode').value = invite || fromHash;
+  if (codeOk(fromHash) && S.name) { joinRoom(fromHash); return; }
+  if (codeOk(invite) || codeOk(fromHash)) {
+    $('#joinCode').value = codeOk(invite) ? invite : fromHash;
     history.replaceState(null, '', '/');
     if (!S.name) $('#nameInput').focus(); else $('#joinBtn').focus();
   } else if (!S.name) $('#nameInput').focus();
+})();
+
+// --------------------------------------------------------------- ripples --
+// A circle of light spreads from wherever you touched. Purely visual, and it cleans
+// up after itself so nothing is left in the page.
+addEventListener('pointerdown', (e) => {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const t = e.target.closest?.('.btn, .act, .icon-btn, .chip, .tab, .row, .recent-main, .play-btn, .text-btn');
+  if (!t) return;
+  const r = t.getBoundingClientRect();
+  const dot = document.createElement('span');
+  dot.className = 'ripple';
+  const size = Math.max(r.width, r.height) * 1.6;
+  dot.style.cssText = `width:${size}px;height:${size}px;left:${e.clientX - r.left - size / 2}px;top:${e.clientY - r.top - size / 2}px`;
+  t.appendChild(dot);
+  dot.addEventListener('animationend', () => dot.remove(), { once: true });
+  setTimeout(() => dot.remove(), 900);
+}, { passive: true });
+
+// The bar at the top gains an edge once there's content behind it.
+$('#main').addEventListener('scroll', () => {
+  $('#room').classList.toggle('scrolled', $('#main').scrollTop > 6);
+}, { passive: true });
+
+// ------------------------------------------------------------------ tilt --
+// Panels lean towards your finger or pointer, so they feel like real objects
+// sitting above the black. Purely visual: it only ever sets a transform.
+(function tilt() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return; // phones: no work while scrolling
+  const SEL = '.join-card, .now-card, .np-next, .recent-row';
+  const MAX = 7; // degrees
+  let el = null;
+  const reset = () => { if (el) { el.style.transform = ''; el.classList.remove('tilting'); el = null; } };
+  addEventListener('pointermove', (e) => {
+    const t = e.target.closest?.(SEL);
+    if (t !== el) reset();
+    if (!t) return;
+    el = t; el.classList.add('tilting');
+    const r = t.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width - .5;
+    const y = (e.clientY - r.top) / r.height - .5;
+    el.style.transform = `perspective(900px) rotateY(${x * MAX * 2}deg) rotateX(${-y * MAX * 2}deg) translateZ(6px)`;
+  }, { passive: true });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave', 'scroll']) addEventListener(ev, reset, { passive: true, capture: true });
 })();
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

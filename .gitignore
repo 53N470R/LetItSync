@@ -1,0 +1,8 @@
+node_modules/
+data/
+.claude/
+*.log
+.env
+for-github/
+LetItSync-for-github.zip
+backups/

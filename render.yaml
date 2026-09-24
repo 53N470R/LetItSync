@@ -4,6 +4,7 @@ services:
     name: letitsync
     runtime: node
     plan: free
+    region: singapore   # closest to India (and to a Supabase project in Mumbai)
     buildCommand: npm ci --omit=dev
     startCommand: node server.js
     healthCheckPath: /healthz
