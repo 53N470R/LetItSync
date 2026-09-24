@@ -24,12 +24,23 @@ const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data
 const TMP_DIR = path.join(DATA_DIR, 'tmp');
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
+const HOST = process.env.HOST || '0.0.0.0';
 const storage = createStorage({ dataDir: DATA_DIR });
-await storage.init();
+
+console.log(`Starting LetItSync with Node ${process.version} on ${HOST}:${PORT}`);
+console.log(`Initializing storage: ${storage.kind}`);
+const storageInitStartedAt = Date.now();
+try {
+  await storage.init();
+  console.log(`Storage initialized successfully in ${Date.now() - storageInitStartedAt} ms`);
+} catch (error) {
+  console.error('Storage initialization failed:', error);
+  throw error;
+}
 
 // Lead times give every device a moment to buffer before the shared start instant.
 const LEAD_NEW = 1500;    // user picked a new song
-const LEAD_AUTO = 900;    // automatic advance (next file is usually preloaded)
+const LEAD_AUTO = 0;      // automatic advance: start at once, so locked phones (no timers) just play
 const LEAD_RESUME = 500;  // resume / restart (data already buffered)
 const LEAD_SEEK = 700;
 const HISTORY_MAX = 50;
@@ -37,7 +48,10 @@ const EMPTY_PAUSE_MS = 10 * 60 * 1000; // pause a room nobody has been in for 10
 // Supabase's free plan caps single files at 50 MB, so default to that when using it.
 const MAX_FILE_MB = Number(process.env.MAX_FILE_MB) || (storage.kind.startsWith('Supabase') ? 50 : 200);
 
-const CODE_RE = /^[A-Z0-9]{5}$/;
+// Room codes: 3-12 characters, any language or symbol, not case sensitive ("party" = "PARTY").
+const CODE_MIN = 3, CODE_MAX = 12;
+const canonCode = (v) => String(v ?? '').normalize('NFKC').replace(/\p{C}/gu, '').replace(/\s+/g, ' ').trim().toUpperCase();
+const validCode = (c) => { const n = [...c].length; return n >= CODE_MIN && n <= CODE_MAX; };
 const FILE_RE = /^[a-f0-9]{12}\.[a-z0-9]{2,5}$/;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I confusion
 const AUDIO_TYPES = { '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.mp4': 'audio/mp4', '.wav': 'audio/wav',
@@ -54,7 +68,7 @@ const cleanText = (v, max = 200) => String(v ?? '').replace(/\p{Cc}/gu, ' ').tri
 
 const rooms = new Map();    // rooms currently in memory
 const loading = new Map();  // code -> in-flight load, so parallel requests share one
-const roomPrefix = (code) => `rooms/${code}`;
+const roomPrefix = (code) => (/^[A-Z0-9]+$/.test(code) ? `rooms/${code}` : `rooms/u-${Buffer.from(code).toString('hex')}`);
 const roomKey = (code) => `${roomPrefix(code)}/room.json`;
 const fileKey = (code, sub, file) => `${roomPrefix(code)}/${sub}/${file}`;
 const songKeys = (code, s) => [fileKey(code, 'files', s.file), ...(s.cover ? [fileKey(code, 'covers', s.cover)] : [])];
@@ -75,8 +89,8 @@ function hydrate(d) {
 }
 
 async function loadRoom(code) {
-  code = String(code || '').toUpperCase();
-  if (!CODE_RE.test(code)) return null;
+  code = canonCode(code);
+  if (!validCode(code)) return null;
   if (rooms.has(code)) return rooms.get(code);
   if (!loading.has(code)) {
     loading.set(code, (async () => {
@@ -88,6 +102,7 @@ async function loadRoom(code) {
       // A server restart interrupts playback: resume later from where it was.
       if (room.playback.playing) room.playback = { playing: false, startedAt: 0, pos: clampPos(room, (now() - room.playback.startedAt) / 1000) };
       rooms.set(code, room);
+      fillMissingCovers(room); // background: find art for songs uploaded without any
       return room;
     })().finally(() => loading.delete(code)));
   }
@@ -169,8 +184,32 @@ function normalize(room) {
 
 const isQueuedOrPlaying = (room, songId) => room.current?.songId === songId || room.queue.some((q) => q.songId === songId);
 
+// When the queue runs out, recently played becomes the new queue: each song once, shuffled,
+// and not starting with the song that just ended. So the room loops forever.
+function refillFromHistory(room) {
+  const seen = new Set();
+  const items = [];
+  for (const h of room.history) {
+    if (seen.has(h.songId) || !findSong(room, h.songId)) continue;
+    seen.add(h.songId);
+    items.push({ qid: hex(), songId: h.songId, by: h.by });
+  }
+  if (!items.length) return false;
+  const justPlayed = room.history.at(-1)?.songId;
+  shuffleInPlace(items);
+  if (items.length > 1 && items[0].songId === justPlayed) {
+    const k = 1 + crypto.randomInt(items.length - 1);
+    [items[0], items[k]] = [items[k], items[0]];
+  }
+  room.queue = items;
+  room.history = [];
+  broadcast(room, { type: 'activity', text: 'Queue finished. Playing recently played songs, shuffled.' });
+  return true;
+}
+
 function advance(room, lead = LEAD_NEW) {
   if (room.current) pushHistory(room, room.current);
+  if (!room.queue.length) refillFromHistory(room); // loop: only once every queued song has played
   room.current = room.queue.shift() || null;
   normalize(room);
   if (room.current) start(room, 0, lead);
@@ -230,7 +269,7 @@ function command(room, client, m) {
 
   switch (m.action) {
     case 'play':
-      if (!room.current) { if (!room.queue.length) return; advance(room); text = `${who} started the music`; }
+      if (!room.current) { if (!room.queue.length && !room.history.length) return; advance(room); text = `${who} started the music`; }
       else if (!room.playback.playing) { start(room, room.playback.pos, LEAD_RESUME); text = `${who} pressed play`; }
       else return;
       break;
@@ -239,7 +278,7 @@ function command(room, client, m) {
       pause(room); text = `${who} paused`;
       break;
     case 'next':
-      if (!room.current && !room.queue.length) return;
+      if (!room.current && !room.queue.length && !room.history.length) return;
       advance(room); text = `${who} skipped to the next song`;
       break;
     case 'prev':
@@ -361,6 +400,20 @@ function command(room, client, m) {
       text = `${who} removed “${s.title}” from the room`;
       break;
     }
+    case 'removeAll': {
+      // Only the songs the person saw when they confirmed; anything uploaded meanwhile stays.
+      const ids = new Set(Array.isArray(m.songIds) ? m.songIds.map(String) : []);
+      const gone = room.library.filter((s) => ids.has(s.id));
+      if (!gone.length) return;
+      room.library = room.library.filter((s) => !ids.has(s.id));
+      room.queue = room.queue.filter((q) => !ids.has(q.songId));
+      room.history = room.history.filter((q) => !ids.has(q.songId));
+      if (room.current && ids.has(room.current.songId)) { room.current = null; advance(room); }
+      for (const s of gone) deleteSongFiles(room, s);
+      libChanged = true;
+      text = `${who} deleted ${gone.length === 1 ? `“${gone[0].title}”` : `all ${gone.length} songs`} from the room`;
+      break;
+    }
     case 'ended': { // fallback when the server doesn't know a song's duration
       if (room.current?.qid !== m.qid || !room.playback.playing) return;
       const s = findSong(room, room.current.songId);
@@ -414,7 +467,7 @@ async function ingest(room, f, by) {
 
   const hash = await sha1File(f.path);
   const dup = room.library.find((s) => s.hash === hash);
-  if (dup) return { skipped: `${original}: already in the library as “${dup.title}”` };
+  if (dup) return { existing: dup, skipped: `${original}: already in the library as “${dup.title}”` };
 
   let meta = null;
   try { meta = await parseFile(f.path, { duration: true }); } catch { /* unreadable tags are fine */ }
@@ -450,6 +503,110 @@ async function ingest(room, f, by) {
   return { song };
 }
 
+// ------------------------------------------------------------ cover art ----
+// Many song files (YouTube converters, some download sites) carry no embedded picture.
+// For those we look the song up in Apple's free public music catalogue and only use a
+// cover when the title AND artist match, so a song never gets someone else's artwork.
+
+const norm = (s) => String(s || '').toLowerCase()
+  .replace(/\(.*?\)|\[.*?\]|\bfeat\.?.*$|\bft\.?.*$/g, ' ')   // drop "(From ...)", "[Official]", "feat. X"
+  .normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const words = (s) => norm(s).split(' ').filter((w) => w.length > 1);
+
+// Hindi titles get spelled many ways in English ("Shayrana", "Shayarana", "Shaayraana"),
+// so titles are also compared by their consonant skeleton: vowels after the first letter
+// dropped and doubled letters collapsed.
+const skeleton = (s) => norm(s).split(' ').map((w) => (w[0] + w.slice(1).replace(/[aeiou]/g, '')).replace(/(.)\1+/g, '$1')).join(' ');
+// The same idea with the spaces removed and silent "h" ignored, for word-split spellings:
+// "Yefitoor Mera" = "Yeh Fitoor Mera", "Kabi" = "Kabhi".
+const squash = (s) => {
+  const t = norm(s).replace(/ /g, '');
+  return t ? (t[0] + t.slice(1).replace(/[aeiouh]/g, '')).replace(/(.)\1+/g, '$1') : '';
+};
+
+// 'exact' = same title in any spelling; 'prefix' = one adds words ("... Today"); null = different.
+function titleMatch(song, hit) {
+  const a = norm(song.title); const b = norm(hit.trackName);
+  if (!a || !b) return null;
+  if (a === b || skeleton(song.title) === skeleton(hit.trackName) || squash(song.title) === squash(hit.trackName)) return 'exact';
+  const pre = (x, y) => x.startsWith(`${y} `) || y.startsWith(`${x} `);
+  if (pre(a, b) || pre(skeleton(song.title), skeleton(hit.trackName))) return 'prefix';
+  return null;
+}
+
+function artistMatches(song, hit) {
+  const artists = words(song.artist);
+  if (!artists.length) return false;
+  const hitArtist = new Set(words(`${hit.artistName} ${hit.collectionArtistName || ''}`));
+  return artists.some((w) => hitArtist.has(w));
+}
+
+// Best cover in a list of results. Title + artist match is certain. Without one, an exact
+// title is accepted when the song has no artist, or when the title has 3+ words (too specific
+// to be a coincidence). Short titles with an unknown artist are skipped to avoid wrong art.
+function pickCover(song, results) {
+  const withArt = results.filter((r) => r.artworkUrl100);
+  const sure = withArt.find((r) => titleMatch(song, r) && artistMatches(song, r));
+  if (sure) return { hit: sure, sure: true };
+  const specific = !words(song.artist).length || norm(song.title).split(' ').length >= 3;
+  const exact = withArt.find((r) => titleMatch(song, r) === 'exact');
+  return exact && specific ? { hit: exact, sure: false } : null;
+}
+
+async function findCoverOnline(song) {
+  const full = `${norm(song.artist)} ${norm(song.title)}`.trim();
+  if (!full) return { done: true };
+  // Indian store first, then the US store (it often has other spellings), then title only.
+  const tries = [[full, 'IN'], [full, 'US'], [norm(song.title), 'IN'], [norm(song.title), 'US']];
+  let hit = null; let fallback = null;
+  for (const [term, country] of tries) {
+    if (!term) continue;
+    const q = new URLSearchParams({ term, media: 'music', entity: 'song', limit: '15', country });
+    const res = await fetch(`https://itunes.apple.com/search?${q}`, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return { done: false }; // try again another time
+    const pick = pickCover(song, (await res.json()).results || []);
+    if (pick?.sure) { hit = pick.hit; break; }
+    if (pick && !fallback) fallback = pick.hit;
+  }
+  hit = hit || fallback;
+  if (!hit) return { done: true };
+  const img = await fetch(hit.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.'), { signal: AbortSignal.timeout(15000) });
+  if (!img.ok) return { done: false };
+  return { done: true, image: Buffer.from(await img.arrayBuffer()) };
+}
+
+// Bump when the matching improves so songs checked by an older version get another try.
+const ART_VERSION = 2;
+
+// Works through a room's songs that have no cover, one at a time, in the background.
+async function fillMissingCovers(room) {
+  if (room.coverJob || room.deleted) return;
+  room.coverJob = true;
+  try {
+    for (const song of room.library.filter((s) => !s.cover && s.artChecked !== ART_VERSION)) {
+      if (room.deleted) return;
+      let found;
+      try { found = await findCoverOnline(song); } catch { found = { done: false }; }
+      if (!findSong(room, song.id)) continue; // deleted meanwhile
+      if (found.image) {
+        const cover = `${song.id}.jpg`;
+        try {
+          await storage.putBuffer(fileKey(room.code, 'covers', cover), found.image, 'image/jpeg');
+          song.cover = cover;
+        } catch (e) { console.error('Could not save cover', e.message); continue; }
+      }
+      if (found.done) song.artChecked = ART_VERSION;
+      if (found.image || found.done) {
+        persist(room);
+        if (found.image) broadcast(room, { type: 'library', songs: room.library });
+      }
+      await new Promise((r) => setTimeout(r, 400)); // be gentle with the catalogue
+    }
+  } finally {
+    room.coverJob = false;
+  }
+}
+
 // ------------------------------------------------------------------ http ----
 
 const app = express();
@@ -468,12 +625,12 @@ app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders(res, file) { if (/\.(html|js|css|webmanifest)$/.test(file)) res.setHeader('Cache-Control', 'no-cache'); },
 }));
 
-app.get('/r/:code', (req, res) => res.redirect(`/?room=${encodeURIComponent(String(req.params.code).toUpperCase())}`));
+app.get('/r/:code', (req, res) => res.redirect(`/?room=${encodeURIComponent(canonCode(req.params.code))}`));
 
 app.post('/api/rooms', express.json(), safe(async (req, res) => {
-  let code = String(req.body?.code || '').toUpperCase().trim();
+  let code = canonCode(req.body?.code);
   if (code) {
-    if (!CODE_RE.test(code)) return res.status(400).json({ error: 'Room code must be exactly 5 letters or numbers.' });
+    if (!validCode(code)) return res.status(400).json({ error: `Room codes must be ${CODE_MIN} to ${CODE_MAX} characters.` });
     if (await loadRoom(code)) return res.status(409).json({ error: `Room ${code} already exists. Join it instead, or pick another code.` });
   } else {
     do { code = Array.from({ length: 5 }, () => CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)]).join(''); } while (await loadRoom(code));
@@ -482,6 +639,16 @@ app.post('/api/rooms', express.json(), safe(async (req, res) => {
   rooms.set(code, room);
   await saveNow(room);
   res.json({ code });
+}));
+
+// What each phone's sync is doing right now (newest first), for tracking down a phone that's out of sync.
+app.get('/api/rooms/:code/debug', safe(async (req, res) => {
+  const room = await loadRoom(req.params.code);
+  if (!room) return res.status(404).json({ error: 'No room with that code.' });
+  res.json({
+    serverNow: new Date().toISOString(), playback: room.playback, current: room.current,
+    members: [...room.clients].map((c) => ({ name: c.name, device: c.device, listening: c.listening, log: [...c.dbg].reverse() })),
+  });
 }));
 
 app.get('/api/rooms/:code', safe(async (req, res) => {
@@ -529,10 +696,13 @@ app.post('/api/rooms/:code/upload', safe(async (req, res, next) => {
   const by = cleanText(req.body?.by, 24) || 'Someone';
   const added = [];
   const skipped = [];
+  const existing = [];
   for (const f of req.files || []) {
     try {
       const r = await ingest(room, f, by);
-      if (r.song) added.push(r.song); else skipped.push(r.skipped);
+      if (r.song) added.push(r.song);
+      else if (r.existing) existing.push(r.existing);
+      else skipped.push(r.skipped);
     } catch (e) {
       console.error('Upload failed', e);
       skipped.push(`${fixName(f.originalname)}: could not be saved`);
@@ -540,23 +710,30 @@ app.post('/api/rooms/:code/upload', safe(async (req, res, next) => {
       fsp.rm(f.path, { force: true }).catch(() => {});
     }
   }
-  if (added.length) {
-    // New uploads go straight to the end of the queue too.
-    for (const s of added) room.queue.push({ qid: hex(), songId: s.id, by });
+  // Every upload lands in the queue, including songs that were already in the library.
+  const requeued = existing.filter((s) => !isQueuedOrPlaying(room, s.id));
+  for (const s of [...added, ...requeued]) room.queue.push({ qid: hex(), songId: s.id, by });
+  if (added.length || requeued.length) {
     normalize(room);
     persist(room);
-    broadcast(room, { type: 'library', songs: room.library });
+    if (added.length) broadcast(room, { type: 'library', songs: room.library });
     broadcast(room, stateMsg(room));
-    broadcast(room, { type: 'activity', text: `${by} added ${added.length === 1 ? `“${added[0].title}”` : `${added.length} songs`} to the library` });
+    const n = added.length + requeued.length;
+    const first = added[0] || requeued[0];
+    broadcast(room, { type: 'activity', text: `${by} added ${n === 1 ? `“${first.title}”` : `${n} songs`} to the queue` });
+    if (added.length) fillMissingCovers(room); // background: songs without embedded art get a cover shortly after
   }
-  res.json({ added: added.length, skipped });
+  for (const s of existing) {
+    skipped.push(`“${s.title}” was already in the library${requeued.includes(s) ? ', added it to the queue' : ' and is already queued'}`);
+  }
+  res.json({ added: added.length, queued: added.length + requeued.length, skipped });
 }));
 
 function serveRoomFile(sub) {
   return safe(async (req, res) => {
-    const code = String(req.params.code).toUpperCase();
+    const code = canonCode(req.params.code);
     const file = String(req.params.file);
-    if (!CODE_RE.test(code) || !FILE_RE.test(file)) return res.status(404).end();
+    if (!validCode(code) || !FILE_RE.test(file)) return res.status(404).end();
     const local = await storage.localFile(fileKey(code, sub, file));
     if (!local) return res.status(404).end();
     res.sendFile(local, { maxAge: '365d', immutable: true }, (err) => {
@@ -588,10 +765,14 @@ wss.on('connection', async (ws, req) => {
     return ws.close(4004, 'bad room');
   }
 
+  const sid = cleanText(u.searchParams.get('sid'), 40);
+  if (sid) {
+    for (const old of room.clients) if (old.sid === sid) { room.clients.delete(old); old.ws.close(4000, 'replaced'); }
+  }
   const client = {
-    ws, id: hex(4), cid: cleanText(u.searchParams.get('cid'), 40), name,
+    ws, id: hex(4), sid, cid: cleanText(u.searchParams.get('cid'), 40), name, lastSeen: Date.now(),
     device: cleanText(u.searchParams.get('device'), 30), listening: false,
-    err: null, offset: 0, lat: 0, rtt: null, joinedAt: Date.now(),
+    err: null, offset: 0, lat: 0, rtt: null, joinedAt: Date.now(), dbg: [],
   };
   room.clients.add(client);
   clearTimeout(room.emptyTimer);
@@ -604,6 +785,7 @@ wss.on('connection', async (ws, req) => {
   membersChanged(room, true);
 
   ws.on('message', (buf) => {
+    client.lastSeen = Date.now();
     let m;
     try { m = JSON.parse(buf); } catch { return; }
     if (m.type === 'ping') return send(ws, { type: 'pong', t0: m.t0, t1: now() }); // answer first, fast
@@ -613,6 +795,11 @@ wss.on('connection', async (ws, req) => {
       client.offset = num(m.offset) ?? 0;
       client.lat = num(m.lat) ?? 0;
       client.rtt = num(m.rtt);
+      // Sync numbers for the debug report: the last ~3 minutes, one entry per status (every 2 s).
+      if (m.dbg && typeof m.dbg === 'object' && JSON.stringify(m.dbg).length < 4000) {
+        client.dbg.push({ at: new Date().toISOString(), ...m.dbg });
+        if (client.dbg.length > 90) client.dbg.shift();
+      }
       return membersChanged(room);
     }
     if (m.type === 'cmd') {
@@ -621,7 +808,7 @@ wss.on('connection', async (ws, req) => {
   });
 
   ws.on('close', () => {
-    room.clients.delete(client);
+    if (!room.clients.delete(client)) return; // already replaced by a newer connection
     if (room.deleted) return;
     membersChanged(room, true);
     if (room.clients.size === 0) {
@@ -639,9 +826,15 @@ setInterval(() => {
     ws.isAlive = false;
     ws.ping();
   }
-}, 25000);
+  // Proxies (Cloudflare on Render) can keep a dead phone's connection answering pings, so also
+  // drop anyone who hasn't sent a message in 90 s (phones in the background beat every 2 s).
+  const cutoff = Date.now() - 90000;
+  for (const room of rooms.values()) {
+    for (const c of room.clients) if (c.lastSeen < cutoff) c.ws.terminate();
+  }
+}, 15000);
 
-server.listen(PORT, () => {
-  console.log(`LetItSync running on http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`LetItSync is listening on ${HOST}:${PORT}`);
   console.log(`Songs and rooms are stored in: ${storage.kind}${storage.kind === 'local disk' ? ` (${DATA_DIR})` : ''}`);
 });

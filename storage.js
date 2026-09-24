@@ -12,7 +12,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export function createStorage({ dataDir }) {
-  const url = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  let url = (process.env.SUPABASE_URL || '').trim();
+  // Keep only "https://<project>.supabase.co": people often paste the "/rest/v1/" API URL instead.
+  try { if (url) url = new URL(url).origin; } catch { /* leave it; the first request will explain */ }
   const key = (process.env.SUPABASE_SERVICE_KEY || '').trim();
   const local = (k) => path.join(dataDir, ...k.split('/'));
   if (url && key) return supabase({ url, key, bucket: process.env.SUPABASE_BUCKET || 'letitsync', local });
@@ -53,6 +55,17 @@ function supabase({ url, key, bucket, local }) {
   // Legacy service_role keys are JWTs and go in both headers; new "sb_secret_" keys only in apikey.
   const auth = key.startsWith('eyJ') ? { apikey: key, Authorization: `Bearer ${key}` } : { apikey: key };
   const api = (p, init = {}) => fetch(`${url}/storage/v1/${p}`, { ...init, headers: { ...auth, ...init.headers } });
+  const INIT_TIMEOUT_MS = Math.max(1000, Number(process.env.SUPABASE_INIT_TIMEOUT_MS) || 10000);
+  const initApi = async (p, init = {}) => {
+    try {
+      return await api(p, { ...init, signal: init.signal || AbortSignal.timeout(INIT_TIMEOUT_MS) });
+    } catch (error) {
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        throw new Error(`Supabase startup request timed out after ${INIT_TIMEOUT_MS} ms (${url}/storage/v1/${p})`);
+      }
+      throw error;
+    }
+  };
   const objectPath = (k) => `object/${bucket}/${k.split('/').map(encodeURIComponent).join('/')}`;
   const downloads = new Map(); // key -> in-flight download, so parallel requests share one
 
@@ -86,11 +99,11 @@ function supabase({ url, key, bucket, local }) {
     kind: `Supabase Storage (bucket "${bucket}")`,
 
     async init() {
-      const res = await api(`bucket/${bucket}`);
+      const res = await initApi(`bucket/${bucket}`);
       if (res.ok) return;
       if (res.status === 401 || res.status === 403) await fail('sign-in (check SUPABASE_SERVICE_KEY)', res);
       if (!(await isMissing(res))) await fail('bucket check', res);
-      const made = await api('bucket', {
+      const made = await initApi('bucket', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: bucket, name: bucket, public: false }),
       });
