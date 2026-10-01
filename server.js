@@ -40,9 +40,9 @@ try {
 
 // Lead times give every device a moment to buffer before the shared start instant.
 const LEAD_NEW = 1500;    // user picked a new song
-const LEAD_AUTO = 0;      // automatic advance: start at once, so locked phones (no timers) just play
-const LEAD_RESUME = 500;  // resume / restart (data already buffered)
-const LEAD_SEEK = 700;
+const LEAD_AUTO = 0;      // the previous song already supplied the transition lead time
+const LEAD_RESUME = 900;  // resume / restart (data already buffered)
+const LEAD_SEEK = 900;
 const HISTORY_MAX = 50;
 const EMPTY_PAUSE_MS = 10 * 60 * 1000; // pause a room nobody has been in for 10 min
 // Supabase's free plan caps single files at 50 MB, so default to that when using it.
@@ -258,7 +258,7 @@ function membersChanged(room, immediate = false) {
 
 // ------------------------------------------------------------- commands ----
 
-const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+const num = (v) => (v == null || v === '' ? null : Number.isFinite(Number(v)) ? Number(v) : null);
 const clampInt = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(num(v) ?? hi)));
 
 function command(room, client, m) {
@@ -788,7 +788,10 @@ wss.on('connection', async (ws, req) => {
     client.lastSeen = Date.now();
     let m;
     try { m = JSON.parse(buf); } catch { return; }
-    if (m.type === 'ping') return send(ws, { type: 'pong', t0: m.t0, t1: now() }); // answer first, fast
+    if (m.type === 'ping') {
+      const t1 = now();
+      return send(ws, { type: 'pong', t0: m.t0, t1, t2: now() }); // receive/send timestamps for NTP-style offset
+    }
     if (m.type === 'status') {
       client.listening = !!m.listening;
       client.err = num(m.err);

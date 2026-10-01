@@ -6,6 +6,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test",
     "icons": "node scripts/make-icons.mjs"
   },
   "engines": {

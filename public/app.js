@@ -110,47 +110,32 @@ function roomPosition() { // the shared timeline position, without this device's
 }
 
 // ------------------------------------------------------------------ clock --
+const clockEstimator = new SyncCore.ClockEstimator();
 const Clock = {
-  offset: 0, rtt: null, samples: [], ready: false, lastAt: 0, farSince: 0,
+  offset: 0, rtt: null, samples: [], ready: false, first: null,
   now() { return performance.now() + this.offset; },
   ping() { if (S.ws?.readyState === 1) S.ws.send(JSON.stringify({ type: 'ping', t0: performance.now() })); },
   onPong(m) {
-    const t1 = performance.now();
-    const rtt = t1 - m.t0;
-    if (!(rtt >= 0 && rtt < 5000)) return;
-    // No answer for a while: the phone slept or lost its connection, and its clock may have
-    // stood still meanwhile, so older samples no longer describe it. (Wall time, because
-    // performance.now() can pause while a phone sleeps.)
-    const wall = Date.now();
-    const woke = this.lastAt > 0 && wall - this.lastAt > 15000;
-    this.lastAt = wall;
-    if (woke) this.samples = [];
-    this.samples.push({ rtt, off: m.t1 - (m.t0 + t1) / 2, at: t1 });
-    this.samples = this.samples.filter((s) => s.at > t1 - 120000).slice(-80);
-    const best = [...this.samples].sort((a, b) => a.rtt - b.rtt);
-    const top = best.slice(0, Math.max(3, Math.ceil(best.length * 0.3)));
-    const off = median(top.map((s) => s.off));
-    this.rtt = best[0].rtt;
-    if (!this.ready) {
-      this.offset = off;
-      if (this.samples.length >= 4) { this.ready = true; this.first = off; Player.tick(); }
-    } else {
-      const d = off - this.offset;
-      if (Math.abs(d) <= 40) { this.farSince = 0; this.offset += d * 0.5; return; }
-      // A big change is real if the phone slept, or if it holds for 10 s. On a jumpy connection
-      // (ping swinging 80-600 ms) it's usually a passing spike, and following it would make
-      // the phone jump away from the right spot and back.
-      if (!this.farSince) this.farSince = wall;
-      if (woke || this.samples.length < 4 || wall - this.farSince > 10000) {
-        this.farSince = 0;
-        Player.errs = []; // the target moved, not the audio: start measuring afresh
-        note('clock', Math.round(off - this.offset));
-        this.offset = off;
-      }
+    const localReceive = performance.now();
+    const wasReady = this.ready;
+    if (!clockEstimator.sample(m.t0, m.t1, Number.isFinite(m.t2) ? m.t2 : m.t1,
+      localReceive, Date.now())) return;
+    this.offset = clockEstimator.offset;
+    this.rtt = clockEstimator.rtt;
+    this.samples = clockEstimator.samples;
+    this.ready = clockEstimator.ready;
+    if (!wasReady && this.ready) {
+      if (this.first == null) this.first = this.offset;
+      Player.phase.reset();
+      Player.tick();
+    } else if (wasReady && !this.ready) {
+      note('clock-reset');
+      Player.phase.reset();
+      Player.err = null;
     }
   },
   burst(n = 16, gap = 35) { for (let i = 0; i < n; i++) setTimeout(() => this.ping(), i * gap); },
-  precision() { return this.rtt == null ? null : this.rtt / 2; },
+  precision() { return clockEstimator.precision(); },
 };
 
 // ----------------------------------------------------------------- player --
@@ -165,8 +150,6 @@ function silentWavUrl() {
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
 }
 const SILENT = silentWavUrl();
-const NOISY_FAR = 0.15; // s: a jumpy (Bluetooth) phone further off than this jumps back into place
-
 const Player = {
   a: new Audio(),
   unlocked: false, unlocking: false,
@@ -175,15 +158,17 @@ const Player = {
   autoLat: store.get('autoLat', true),
   autoTune: store.get('autoTune', true),
   keepAwake: store.get('keepAwake', true), // see keepAlive()
-  outLat: store.get('outLat', 0),       // ms, reported speaker/output delay
+  outLat: 0,                            // ms, freshly reported speaker/output delay
+  outputKnown: false,
   seekLead: store.get('seekLead', 0.06), // learned: how late a seek lands (s)
   startLead: store.get('startLead', 0.04), // learned: how late play() starts sound (s)
-  songKey: null, errs: [], err: null, holdUntil: 0, lastSeek: 0, lastTry: 0, hold: false, unquietOnSeek: false,
+  songKey: null, errs: [], err: null, holdUntil: 0, startupUntil: 0, lastSeek: 0, lastTry: 0, hold: false, unquietOnSeek: false,
   correcting: false, calib: null, startTimer: null, lastTune: null,
   // Position readings on some phones (Android + Bluetooth especially) jump around by 100+ ms even
   // though the sound itself is smooth. `noise` measures that; when it's high we average over a
   // longer window and correct gently instead of chasing every jump.
-  noise: 0, tolerance: 0, lastRateChange: 0, cum: 0, lastTickAt: 0,
+  noise: 0, tolerance: 0, lastRateChange: 0, lastControlAt: 0,
+  phase: new SyncCore.PhaseController(),
   jumpFails: 0, // jumps in a row that didn't land; after two, the wait before the next one doubles
   settleSince: 0, moves: [], // see settle()
   early: null, parked: null, // start instant (song position) we started ahead of / parked at
@@ -197,10 +182,10 @@ const Player = {
     const p = S.playback;
     // `start` is where the song (re)starts: 0 for a new song, the resume/seek point otherwise.
     return p.playing
-      ? { song: s, playing: true, pos: (Clock.now() - p.startedAt) / 1000 + this.adj(), start: p.pos || 0 }
+      ? { song: s, playing: true, pos: SyncCore.timelinePosition(p, Clock.now(), this.manual + (this.autoLat ? this.outLat : 0)), start: p.pos || 0 }
       : { song: s, playing: false, pos: p.pos };
   },
-  target(d) { return d.playing ? (Clock.now() - S.playback.startedAt) / 1000 + this.adj() : d.pos; },
+  target(d) { return d.playing ? SyncCore.timelinePosition(S.playback, Clock.now(), this.manual + (this.autoLat ? this.outLat : 0)) : d.pos; },
   setTime(t) { try { this.a.currentTime = Math.max(0, t); } catch { /* not seekable yet */ } },
   setRate(r) { if (Math.abs(this.a.playbackRate - r) > 0.0004) this.a.playbackRate = r; },
   // Gentle steering: speed moves in small steps and changes at most once per `minGap` ms, because
@@ -263,6 +248,7 @@ const Player = {
     this.clearStart();
     this.songKey = d.song.id;
     this.errs = []; this.err = null; this.calib = null; this.correcting = false;
+    this.phase.reset(); this.lastControlAt = 0;
     this.a.src = mediaUrl(d.song);
     this.a.playbackRate = 1;
     this.a.load();
@@ -270,7 +256,9 @@ const Player = {
 
   play(calib) {
     this.settle(); this.calib = calib; this.correcting = false;
-    this.holdUntil = performance.now() + 350;
+    const now = performance.now();
+    this.holdUntil = now + 350;
+    this.startupUntil = now + 2000;
     this.setRate(1);
     const p = this.a.play();
     // A refusal while in the background isn't "needs a tap"; we'll know for sure once visible.
@@ -344,90 +332,56 @@ const Player = {
       this.lastSeek = performance.now();
       return;
     }
-    // `cum` = how far our own speed changes have moved us so far. Readings are stored with that
-    // taken out, so old readings still describe the present and averaging doesn't lag behind.
     const t = performance.now();
-    // The speed only changes here, so it held for the whole gap since the last check: count all of
-    // it (a cap here turned slow checks into fake errors). After a very long gap (the phone was
-    // frozen) the old readings are useless, so start measuring afresh.
-    const gap = this.lastTickAt ? (t - this.lastTickAt) / 1000 : 0;
-    if (gap > 3) this.errs = [];
-    else if (!a.paused) this.cum += (a.playbackRate - 1) * gap;
-    this.lastTickAt = t;
+    if (t - this.lastControlAt < SyncCore.SYNC.intervalMs) return;
+    this.lastControlAt = t;
     if (a.seeking || t < this.holdUntil) return;
     if (!this.settled(t)) return;
 
     const e = a.currentTime - pos; // + = we are ahead of the room
-    this.errs.push(e - this.cum);
-    if (this.errs.length > 80) this.errs.shift(); // last ~8 s of readings
-
-    // How jumpy are this phone's readings? (median distance from the median, last ~2.5 s)
-    const recent = this.errs.slice(-25);
-    if (recent.length >= 8) {
-      const m = median(recent);
-      this.noise = median(recent.map((x) => Math.abs(x - m)));
-    }
-    const noisy = this.noisy();
+    this.errs.push(e);
+    if (this.errs.length > 20) this.errs.shift();
+    const buffered = a.buffered.length
+      ? Math.max(0, a.buffered.end(a.buffered.length - 1) - a.currentTime) : 0;
 
     if (this.calib) {
-      // Learn how late jumps / starts land on this phone. Jumpy (Bluetooth) readings need ~1.5 s
-      // to average out first; without this they never learned, so every jump landed equally
-      // far off and was followed by another one, again and again (heard as stutter).
-      if (this.errs.length < (noisy ? 15 : 3)) return;
-      const em = median(this.errs) + this.cum;
-      // Readings are taken once the sound really moves (see settle()), so they're trustworthy:
-      // learn nearly all of it in one go, even a second or more (Bluetooth phones land that far off).
-      if (Math.abs(em) < 3) {
+      if (this.errs.length < 2) return;
+      const em = median(this.errs);
+      if (Math.abs(em) < 1.5) {
         const k = this.calib;
-        this[k] = clamp(this[k] - clamp(em, -1.5, 1.5) * 0.9, 0, 2.5);
+        this[k] = clamp(this[k] - em * 0.9, 0, 2.5);
         store.set(k, Math.round(this[k] * 10000) / 10000);
       }
-      // A jump that still landed far off would only be followed by another: wait a bit longer next time.
-      const missed = Math.abs(em) > (noisy ? NOISY_FAR : this.seekLead > 0.25 ? 0.3 : 0.12);
-      this.jumpFails = missed ? Math.min(this.jumpFails + 1, 2) : 0;
       note(`land:${this.calib}`, Math.round(em * 1000));
       this.calib = null;
-    }
-
-    // Offset right now: clean phones average ~1 s of readings, jumpy (Bluetooth) phones ~8 s.
-    const win = noisy ? this.errs : this.errs.slice(-7);
-    const em = median(win) + this.cum;
-    this.err = em;
-    const ae = Math.abs(em);
-    const sinceJump = t - this.lastSeek;
-
-    if (noisy) {
-      // A bigger speed set in normal mode must not linger here, where speed changes are rare.
-      if (Math.abs(a.playbackRate - 1) > 0.011) { this.setRate(1); this.lastRateChange = 0; }
-      if (this.errs.length < 15) { this.steerRate(1); return; } // collect ~1.5 s before judging
-      // Readings arrive in chunks, so only ~1 in 3 is independent. Act only when the average is
-      // off by clearly more than its own uncertainty; never jump for a single bad reading.
-      const uncertainty = (this.noise * 1.25) / Math.sqrt(win.length / 3);
-      const act = Math.max(0.015, uncertainty * 3);
-      this.tolerance = act;
-      // Being together matters more than a smooth sound: jump whenever the average is clearly off,
-      // however jumpy the readings are (a limit that grew with them let 1-2 s errors stand).
-      const far = Math.max(NOISY_FAR, uncertainty * 3);
-      if (ae > far && sinceJump > (this.jumpFails >= 2 ? 5000 : 2500)) { this.jumpTo(pos); return; }
-      if (this.correcting ? ae < act / 2 : ae < act) { this.correcting = false; this.steerRate(1, 3000); }
-      else { this.correcting = true; this.steerRate(1 - clamp(em / 4, -0.01, 0.01), 3000, 0.0025); } // remove it over ~4 s
+      if (SyncCore.shouldHardResync(em, { startup: t <= this.startupUntil, buffered }) &&
+          t - this.phase.lastEmergencyAt >= SyncCore.SYNC.emergencyCooldownMs) {
+        this.jumpTo(pos);
+        return;
+      }
+      this.errs = [];
+      this.phase.reset();
+      this.setRate(1);
       return;
     }
 
-    // A jump on a phone whose sound takes long to restart (Bluetooth: ~0.7 s of silence) costs
-    // more than it saves for small errors, so there only big ones jump and speed does the rest.
-    const jumpAt = this.seekLead > 0.25 ? 0.3 : 0.12;
-    if (ae > jumpAt && sinceJump > (this.jumpFails >= 2 ? 3000 : 1500) && this.errs.length >= 3) { this.jumpTo(pos); return; }
-    this.tolerance = 0.008;
-    if (this.correcting ? ae < 0.003 : ae < 0.008) { this.correcting = false; this.steerRate(1); }
-    else { this.correcting = true; this.steerRate(1 - clamp(em, -0.1, 0.1)); } // up to 10 %: 100 ms goes in ~1 s
+    const result = this.phase.update(e, t, {
+      startup: t <= this.startupUntil,
+      buffered,
+    });
+    this.err = result.filtered;
+    this.noise = result.noise;
+    this.tolerance = Math.max(SyncCore.SYNC.deadbandSeconds, Math.min(0.03, result.noise * 2.5));
+    if (result.hardResync) { this.jumpTo(pos); return; }
+    this.correcting = Math.abs(result.rate - 1) > 0.0004;
+    this.setRate(result.rate);
   },
 
   // After a jump, a start or a stall, some phones (Bluetooth especially) hold the position still
   // for half a second or so before the sound really moves. Readings from that pause look like
   // the phone falling behind, and learning from them sent every next jump the wrong way. So
   // measuring waits until the position has moved at normal speed for 0.4 s.
-  settle() { this.settleSince = performance.now(); this.moves = []; this.errs = []; },
+  settle() { this.settleSince = performance.now(); this.moves = []; this.errs = []; this.phase.reset(); },
   settled(t) {
     if (!this.settleSince) return true;
     const a = this.a;
@@ -449,25 +403,16 @@ const Player = {
     this.stats.jumps++; note('jump', this.err == null ? null : Math.round(this.err * 1000));
     this.setRate(1);
     this.setTime(pos + this.seekLead);
-    this.lastSeek = performance.now();
-    this.holdUntil = performance.now() + 500;
+    const t = performance.now();
+    this.lastSeek = t;
+    this.holdUntil = t + 500;
     this.errs = []; this.calib = 'seekLead';
+    this.phase.reset(t);
   },
 
-  relock() { // used by "Tune now" and auto-tune: re-measure and snap onto the timeline
-    this.errs = []; this.correcting = false;
-    const d = this.desired();
-    const t = d?.playing ? this.target(d) : 0;
-    // Not while the sound is still coming back after a start (its position stands still then), and
-    // on phones whose sound takes long to restart only for a big error: each seek there is silence.
-    const far = this.seekLead > 0.25 ? 0.3 : 0.025;
-    if (!this.noisy() && !this.settleSince && d?.playing && !this.a.paused && !this.a.seeking && t > d.start && Math.abs(this.a.currentTime - t) > far) {
-      this.setRate(1);
-      this.setTime(this.target(d) + this.seekLead);
-      this.lastSeek = performance.now();
-      this.holdUntil = performance.now() + 400;
-      this.calib = 'seekLead';
-    }
+  relock() { // re-measure without introducing a mid-song seek
+    this.errs = []; this.correcting = false; this.err = null;
+    this.phase.reset();
     this.lastTune = Date.now();
   },
 
@@ -559,19 +504,57 @@ Player.a.addEventListener('error', () => {
   toast(`This device can't play “${s.title}” (unsupported format?)`, true);
 });
 
-function measureLatency() {
+let latencyContext = null;
+let latencyGeneration = 0;
+async function measureLatency(recreate = false) {
+  const generation = ++latencyGeneration;
   const C = window.AudioContext || window.webkitAudioContext;
-  if (!C || !('outputLatency' in C.prototype)) return; // Safari doesn't report it
+  if (recreate) {
+    Player.outLat = 0;
+    Player.outputKnown = false;
+    Player.phase.reset();
+  }
+  if (!C || !('outputLatency' in C.prototype)) {
+    Player.outLat = 0;
+    Player.outputKnown = false;
+    Player.phase.reset();
+    renderTune();
+    return;
+  }
   try {
-    const ctx = new C();
-    ctx.resume().then(() => setTimeout(() => {
-      const l = ctx.outputLatency;
-      if (typeof l === 'number' && l > 0 && l < 1) { Player.outLat = Math.round(l * 1000); store.set('outLat', Player.outLat); }
-      ctx.close().catch(() => {});
-      renderTune();
-    }, 600)).catch(() => ctx.close().catch(() => {}));
+    if (recreate && latencyContext) {
+      const old = latencyContext;
+      latencyContext = null;
+      old.close().catch(() => {});
+    }
+    if (!latencyContext || latencyContext.state === 'closed') {
+      const options = { latencyHint: 'interactive' };
+      if (Player.a.sinkId && 'sinkId' in C.prototype) options.sinkId = Player.a.sinkId;
+      latencyContext = new C(options);
+    }
+    await latencyContext.resume().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    if (generation !== latencyGeneration) return;
+    const lead = SyncCore.outputLeadMs(latencyContext);
+    const previousLead = Player.outLat;
+    const wasKnown = Player.outputKnown;
+    if (lead != null) {
+      Player.outLat = lead;
+      Player.outputKnown = true;
+    } else {
+      Player.outLat = 0;
+      Player.outputKnown = false;
+    }
+    if (Player.outLat !== previousLead || Player.outputKnown !== wasKnown) Player.phase.reset();
+    renderTune();
   } catch { /* ignore */ }
 }
+
+if (navigator.mediaDevices?.addEventListener) {
+  navigator.mediaDevices.addEventListener('devicechange', () => measureLatency(true));
+}
+Player.a.addEventListener('sinkchange', () => measureLatency(true));
+setInterval(() => { if (Player.unlocked) measureLatency(); }, 30000);
 
 setInterval(() => Player.tick(), 100);
 
@@ -654,7 +637,7 @@ function sendStatus() {
   S.ws.send(JSON.stringify({
     type: 'status', listening: Player.listening(),
     err: Player.err == null ? null : Math.round(Player.err * 10000) / 10,
-    offset: Player.manual, lat: Player.autoLat ? Player.outLat : 0,
+    offset: Player.manual, lat: Player.autoLat && Player.outputKnown ? Player.outLat : null,
     rtt: Clock.rtt == null ? null : Math.round(Clock.rtt),
     dbg: syncDebug(),
   }));
@@ -670,9 +653,9 @@ function syncDebug() {
     cur: ms(a.currentTime), target: d?.playing ? ms(Player.target(d)) : null, err: ms(Player.err),
     noise: ms(Player.noise), noisy: Player.noisy(), tol: ms(Player.tolerance),
     seekLead: ms(Player.seekLead), startLead: ms(Player.startLead), jumpFails: Player.jumpFails,
-    manual: Player.manual, autoLat: Player.autoLat, outLat: Player.outLat,
+    manual: Player.manual, autoLat: Player.autoLat, outLat: Player.outputKnown ? Player.outLat : null,
     rtt: Clock.rtt == null ? null : Math.round(Clock.rtt), samples: Clock.samples.length, ...Player.stats,
-    raw: Player.errs.slice(-20).map((x) => Math.round((x + Player.cum) * 1000)), // last ~2 s of readings
+    raw: Player.errs.slice(-20).map((x) => Math.round(x * 1000)),
     ahead: a.buffered.length ? ms(a.buffered.end(a.buffered.length - 1) - a.currentTime) : null,
     clk: Clock.first == null ? null : Math.round(Clock.offset - Clock.first),
     rtts: Clock.samples.slice(-10).map((x) => Math.round(x.rtt)),
@@ -687,6 +670,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     if (S.ws?.readyState !== 1 && S.ws?.readyState !== 0) connect();
     Clock.burst(8);
+    if (Player.unlocked) measureLatency();
   }
   Player.tick(); // going to the background while paused starts the inaudible keep-alive right away
 });
@@ -1585,7 +1569,7 @@ autoTuneT.addEventListener('change', () => { Player.autoTune = autoTuneT.checked
 const keepAwakeT = $('#keepAwakeToggle');
 keepAwakeT.checked = Player.keepAwake;
 keepAwakeT.addEventListener('change', () => { Player.keepAwake = keepAwakeT.checked; store.set('keepAwake', Player.keepAwake); });
-autoLatT.addEventListener('change', () => { Player.autoLat = autoLatT.checked; store.set('autoLat', Player.autoLat); Player.errs = []; sendStatus(); renderTune(); });
+autoLatT.addEventListener('change', () => { Player.autoLat = autoLatT.checked; store.set('autoLat', Player.autoLat); Player.errs = []; Player.phase.reset(); sendStatus(); renderTune(); });
 $('#tuneNowBtn').addEventListener('click', () => {
   // Re-test from scratch: leave steady mode; it comes back by itself if this phone still stutters.
   measureLatency();
