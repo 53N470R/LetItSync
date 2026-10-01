@@ -7,9 +7,10 @@
  *     so the offset is the median of the fastest 30 %.
  *  2. Timeline: the server says "position 0 of this song is heard at server time T".
  *     So where we *should* be right now = (serverNow − T) / 1000 + our tune offset.
- *  3. Lock: every 100 ms we compare the audio element's real position with that target.
- *     Small errors are removed by nudging playbackRate (±10 % max), big ones by seeking.
- *     Seek/start latencies are learned per device so the jumps land on time; readings are
+ *  3. Lock: every 500 ms we compare the audio element's real position with that target.
+ *     A filtered PI loop removes drift with slew-limited playbackRate changes (±1.2 % max).
+ *     Seeking is reserved for startup or catastrophic recovery. Seek/start latencies are
+ *     learned per device so the jumps land on time; readings are
  *     only taken once the audio is really moving again after a jump, start or stall.
  */
 

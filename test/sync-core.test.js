@@ -60,6 +60,7 @@ function simulate(initialError, { seconds = 60, drift = 0, jitter = () => 0, sta
   let hardResyncs = 0;
   let maxRateDelta = 0;
   let maxRateStep = 0;
+  let lastOutsideLockAt = 0;
   for (let i = 0; i < seconds * 2; i++) {
     const at = i * SYNC.intervalMs;
     const result = controller.update(error + jitter(i), at, {
@@ -76,9 +77,22 @@ function simulate(initialError, { seconds = 60, drift = 0, jitter = () => 0, sta
     } else {
       error += (result.rate - 1 + drift) * SYNC.intervalMs / 1000;
     }
+    if (Math.abs(error) >= 0.015) lastOutsideLockAt = at + SYNC.intervalMs;
   }
-  return { controller, error, hardResyncs, maxRateDelta, maxRateStep };
+  return { controller, error, hardResyncs, maxRateDelta, maxRateStep,
+    settledAtSeconds: lastOutsideLockAt / 1000 };
 }
+
+test('closed loop removes useful phase errors promptly without seeking', () => {
+  for (const [initialError, deadline] of [[0.04, 8], [-0.04, 8], [0.075, 12], [-0.075, 12], [0.3, 35], [-0.3, 35]]) {
+    const result = simulate(initialError, { seconds: 60 });
+    assert.equal(result.hardResyncs, 0, `${initialError} caused a seek`);
+    assert.ok(result.settledAtSeconds <= deadline,
+      `${initialError} took ${result.settledAtSeconds}s to remain inside 15 ms`);
+    assert.ok(result.maxRateDelta <= SYNC.maxRateDelta + 1e-12);
+    assert.ok(result.maxRateStep <= SYNC.maxRateSlewPerSecond * SYNC.intervalMs / 1000 + 1e-12);
+  }
+});
 
 test('normal drift converges smoothly without steady-state seeks', () => {
   for (const initialError of [0.075, -0.075, 0.3, -0.3]) {

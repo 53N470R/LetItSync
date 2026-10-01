@@ -9,8 +9,14 @@
     startupJumpSeconds: 0.12,
     emergencySeconds: 0.5,
     emergencyCooldownMs: 15000,
-    maxRateDelta: 0.004,
-    maxRateSlewPerSecond: 0.001,
+    // Gain-scheduled PI loop: gentle near lock, faster for clearly audible phase error.
+    proportionalGainNear: 0.06,
+    proportionalGainNormal: 0.12,
+    proportionalGainRecovery: 0.18,
+    integralGain: 0.008,
+    integralLimit: 0.18,
+    maxRateDelta: 0.012,
+    maxRateSlewPerSecond: 0.003,
   });
 
   const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
@@ -141,10 +147,14 @@
       const tolerance = Math.max(SYNC.deadbandSeconds, Math.min(0.03, this.noise * 2.5));
       const error = Math.abs(this.filtered) <= tolerance
         ? 0 : this.filtered - Math.sign(this.filtered) * tolerance;
-      if (error) this.integral = clamp(this.integral + error * elapsed, -0.25, 0.25);
+      if (error) this.integral = clamp(this.integral + error * elapsed,
+        -SYNC.integralLimit, SYNC.integralLimit);
       else this.integral *= Math.max(0, 1 - elapsed * 0.2);
 
-      const correction = clamp(-0.04 * error - 0.004 * this.integral,
+      const magnitude = Math.abs(error);
+      const proportionalGain = magnitude < 0.02 ? SYNC.proportionalGainNear
+        : magnitude < 0.06 ? SYNC.proportionalGainNormal : SYNC.proportionalGainRecovery;
+      const correction = clamp(-proportionalGain * error - SYNC.integralGain * this.integral,
         -SYNC.maxRateDelta, SYNC.maxRateDelta);
       this.commanded = 1 + correction;
       this.rate += clamp(this.commanded - this.rate,
