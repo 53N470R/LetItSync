@@ -32,3 +32,13 @@ In testing, two devices stayed within about 3 ms on average of each other. The w
 - Supported formats depend on the browser. MP3 and M4A/AAC work everywhere. FLAC, WAV and OGG work in most places, but iPhones can't play some OGG/Opus files.
 - On a ride: Android keeps playing and moving to the next song with the screen off. iPhones keep playing the current song when locked, but may not start the next one until the screen is back on.
 - Mobile data: each phone streams every song itself (about 3–8 MB per song), and the next song is downloaded ahead of time so gaps in signal don't interrupt it.
+
+## Cloudflare Worker deployment
+
+This repository includes a Worker proxy for the static frontend. Deploy the Node server first using the settings in `render.yaml`, then set the Worker secret `BACKEND_ORIGIN` to that server's public HTTPS origin. The Worker serves `public/` and forwards `/api/*`, `/healthz`, and `/ws` to the Node server.
+
+```bash
+npx wrangler login
+npx wrangler secret put BACKEND_ORIGIN
+npx wrangler deploy
+```
