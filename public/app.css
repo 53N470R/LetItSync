@@ -133,6 +133,7 @@ svg { display: block; }
 #home { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: 100dvh; padding: calc(24px + var(--safe-t)) 16px calc(24px + var(--safe-b)); background: var(--bg); }
 .home-top { position: absolute; top: calc(10px + var(--safe-t)); right: 10px; }
 .home-wrap { width: 100%; max-width: 384px; margin: 0 auto; animation: rise .35s ease-out both; }
+.build-number { margin: 12px 0 0; text-align: center; font: 12px/1.5 var(--mono); color: var(--text-2); }
 @keyframes rise { from { opacity: 0; transform: translateY(12px); } }
 .brand { display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 14px; }
 .brand-logo { width: 84px; height: 84px; }
