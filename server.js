@@ -43,6 +43,7 @@ const LEAD_NEW = 1500;    // user picked a new song
 const LEAD_AUTO = 0;      // the previous song already supplied the transition lead time
 const LEAD_RESUME = 900;  // resume / restart (data already buffered)
 const LEAD_SEEK = 900;
+const READY_TIMEOUT_MS = 1200;
 const HISTORY_MAX = 50;
 const EMPTY_PAUSE_MS = 10 * 60 * 1000; // pause a room nobody has been in for 10 min
 // Supabase's free plan caps single files at 50 MB, so default to that when using it.
@@ -81,7 +82,9 @@ function hydrate(d) {
     queue: d.queue || [],
     history: d.history || [],
     current: d.current || null,
-    playback: d.playback || { playing: false, startedAt: 0, pos: 0 },
+    playback: { generation: 0, preparing: false,
+      ...(d.playback || { playing: false, startedAt: 0, pos: 0 }) },
+    pending: null,
     clients: new Set(),
     timer: null, emptyTimer: null, membersTimer: null, saveTimer: null,
     saving: Promise.resolve(),
@@ -100,7 +103,11 @@ async function loadRoom(code) {
       const room = hydrate(data);
       normalize(room); // also cleans up duplicates saved by older versions
       // A server restart interrupts playback: resume later from where it was.
-      if (room.playback.playing) room.playback = { playing: false, startedAt: 0, pos: clampPos(room, (now() - room.playback.startedAt) / 1000) };
+      if (room.playback.playing || room.playback.preparing) room.playback = {
+        playing: false, preparing: false, startedAt: 0,
+        pos: clampPos(room, room.playback.playing ? (now() - room.playback.startedAt) / 1000 : room.playback.pos),
+        generation: room.playback.generation + 1,
+      };
       rooms.set(code, room);
       fillMissingCovers(room); // background: find art for songs uploaded without any
       return room;
@@ -138,13 +145,45 @@ function clampPos(room, pos) {
 }
 
 function start(room, pos = 0, lead = LEAD_NEW) {
-  room.playback = { playing: true, startedAt: now() + lead - pos * 1000, pos };
-  scheduleEnd(room);
+  clearTimeout(room.pending?.timer);
+  clearTimeout(room.timer);
+  const generation = (room.playback.generation || 0) + 1;
+  if (lead === LEAD_AUTO) {
+    room.pending = null;
+    room.playback = { playing: true, preparing: false, startedAt: now() - pos * 1000, pos, generation };
+    scheduleEnd(room);
+    return;
+  }
+  room.playback = { playing: false, preparing: true, startedAt: 0, pos, generation };
+  room.pending = { generation, ready: new Set(), participants: new Set([...room.clients].map((c) => c.id)), lead,
+    timer: setTimeout(() => commitStart(room, generation), READY_TIMEOUT_MS) };
 }
 
 function pause(room) {
-  room.playback = { playing: false, startedAt: 0, pos: clampPos(room, position(room)) };
+  const pos = clampPos(room, position(room));
+  clearTimeout(room.pending?.timer); room.pending = null;
+  room.playback = { playing: false, preparing: false, startedAt: 0, pos,
+    generation: (room.playback.generation || 0) + 1 };
   clearTimeout(room.timer);
+}
+
+function commitStart(room, generation) {
+  const pending = room.pending;
+  if (!pending || pending.generation !== generation || room.playback.generation !== generation) return;
+  clearTimeout(pending.timer); room.pending = null;
+  const networkLead = Math.max(0, ...[...room.clients].map((c) => Math.min(1500, c.rtt || 0) * 2));
+  room.playback = { ...room.playback, playing: true, preparing: false,
+    startedAt: now() + Math.max(pending.lead, networkLead + 500) - room.playback.pos * 1000 };
+  scheduleEnd(room);
+  changed(room);
+}
+
+function readyToStart(room, client, generation) {
+  const pending = room.pending;
+  if (!pending || pending.generation !== generation) return;
+  pending.ready.add(client.id);
+  if ([...room.clients].filter((c) => pending.participants.has(c.id))
+      .every((candidate) => pending.ready.has(candidate.id))) commitStart(room, generation);
 }
 
 function scheduleEnd(room) {
@@ -155,9 +194,10 @@ function scheduleEnd(room) {
   const song = findSong(room, room.current.songId);
   if (!song?.duration) return; // a client will report the duration or the `ended` event
   const qid = room.current.qid;
+  const generation = p.generation;
   const endAt = p.startedAt + song.duration * 1000;
   room.timer = setTimeout(() => {
-    if (room.current?.qid !== qid || !room.playback.playing) return;
+    if (room.current?.qid !== qid || room.playback.generation !== generation || !room.playback.playing) return;
     advance(room, LEAD_AUTO);
     changed(room);
   }, Math.max(0, endAt - now()) + 120);
@@ -213,7 +253,12 @@ function advance(room, lead = LEAD_NEW) {
   room.current = room.queue.shift() || null;
   normalize(room);
   if (room.current) start(room, 0, lead);
-  else { room.playback = { playing: false, startedAt: 0, pos: 0 }; clearTimeout(room.timer); }
+  else {
+    clearTimeout(room.pending?.timer); room.pending = null;
+    room.playback = { playing: false, preparing: false, startedAt: 0, pos: 0,
+      generation: (room.playback.generation || 0) + 1 };
+    clearTimeout(room.timer);
+  }
 }
 
 function shuffleInPlace(arr) {
@@ -270,11 +315,11 @@ function command(room, client, m) {
   switch (m.action) {
     case 'play':
       if (!room.current) { if (!room.queue.length && !room.history.length) return; advance(room); text = `${who} started the music`; }
-      else if (!room.playback.playing) { start(room, room.playback.pos, LEAD_RESUME); text = `${who} pressed play`; }
+      else if (!room.playback.playing && !room.playback.preparing) { start(room, room.playback.pos, LEAD_RESUME); text = `${who} pressed play`; }
       else return;
       break;
     case 'pause':
-      if (!room.playback.playing) return;
+      if (!room.playback.playing && !room.playback.preparing) return;
       pause(room); text = `${who} paused`;
       break;
     case 'next':
@@ -295,7 +340,8 @@ function command(room, client, m) {
       const p = num(m.pos);
       if (!room.current || p == null) return;
       const pos = clampPos(room, p);
-      if (room.playback.playing) start(room, pos, LEAD_SEEK); else room.playback.pos = pos;
+      if (room.playback.playing || room.playback.preparing) start(room, pos, LEAD_SEEK);
+      else { room.playback.pos = pos; room.playback.generation = (room.playback.generation || 0) + 1; }
       break;
     }
     case 'playNow': {
@@ -663,6 +709,7 @@ app.delete('/api/rooms/:code', express.json(), safe(async (req, res) => {
   if (!room) return res.status(404).json({ error: 'No room with that code.' });
   const by = cleanText(req.body?.by, 24) || 'Someone';
   room.deleted = true;
+  clearTimeout(room.pending?.timer); room.pending = null;
   for (const t of ['timer', 'emptyTimer', 'membersTimer', 'saveTimer']) clearTimeout(room[t]);
   for (const c of room.clients) {
     send(c.ws, { type: 'error', deleted: true, error: `Room ${room.code} was deleted by ${by}.` });
@@ -792,6 +839,7 @@ wss.on('connection', async (ws, req) => {
       const t1 = now();
       return send(ws, { type: 'pong', t0: m.t0, t1, t2: now() }); // receive/send timestamps for NTP-style offset
     }
+    if (m.type === 'ready') { readyToStart(room, client, Number(m.generation)); return; }
     if (m.type === 'status') {
       client.listening = !!m.listening;
       client.err = num(m.err);
@@ -817,7 +865,7 @@ wss.on('connection', async (ws, req) => {
     if (room.clients.size === 0) {
       clearTimeout(room.emptyTimer);
       room.emptyTimer = setTimeout(() => {
-        if (room.clients.size === 0 && room.playback.playing) { pause(room); persist(room); }
+        if (room.clients.size === 0 && (room.playback.playing || room.playback.preparing)) { pause(room); persist(room); }
       }, EMPTY_PAUSE_MS);
     }
   });

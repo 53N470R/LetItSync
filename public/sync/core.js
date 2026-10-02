@@ -45,6 +45,40 @@
     return (serverNowMs - playback.startedAt + outputOffsetMs) / 1000;
   }
 
+  function acceptPlaybackUpdate(current, incoming, currentQid, incomingQid) {
+    return (incoming?.generation ?? 0) >= (current?.generation ?? 0);
+  }
+
+  function scheduledAudioTime(audioNowSeconds, masterStartMs, serverNowMs) {
+    return audioNowSeconds + Math.max(0, (masterStartMs - serverNowMs) / 1000);
+  }
+
+  const TRANSITIONS = Object.freeze({
+    IDLE: ['LOADING', 'BUFFERING', 'READY', 'WAITING_FOR_START', 'ACQUIRING_LOCK'],
+    LOADING: ['BUFFERING', 'READY', 'WAITING_FOR_START'],
+    BUFFERING: ['READY', 'WAITING_FOR_START', 'ACQUIRING_LOCK', 'SUSPENDED'],
+    READY: ['BUFFERING', 'WAITING_FOR_START', 'ACQUIRING_LOCK', 'SUSPENDED'],
+    WAITING_FOR_START: ['BUFFERING', 'ACQUIRING_LOCK', 'SUSPENDED'],
+    ACQUIRING_LOCK: ['LOCKED', 'RECOVERING', 'BUFFERING', 'WAITING_FOR_START', 'SUSPENDED'],
+    LOCKED: ['RECOVERING', 'BUFFERING', 'SUSPENDED', 'ACQUIRING_LOCK'],
+    RECOVERING: ['ACQUIRING_LOCK', 'LOCKED', 'BUFFERING', 'SUSPENDED'],
+    SUSPENDED: ['BUFFERING', 'READY', 'WAITING_FOR_START', 'ACQUIRING_LOCK', 'RECOVERING'],
+    ERROR: ['LOADING', 'BUFFERING'],
+  });
+
+  class SyncStateMachine {
+    constructor() { this.state = 'IDLE'; }
+    transition(next) {
+      if (next === this.state) return true;
+      if (next === 'IDLE' || next === 'LOADING' || next === 'BUFFERING' ||
+          next === 'READY' || next === 'ERROR' || TRANSITIONS[this.state]?.includes(next)) {
+        this.state = next;
+        return true;
+      }
+      return false;
+    }
+  }
+
   class ClockEstimator {
     constructor() { this.reset(); }
 
@@ -152,8 +186,12 @@
       else this.integral *= Math.max(0, 1 - elapsed * 0.2);
 
       const magnitude = Math.abs(error);
+      // Continuous gain scheduling avoids target-rate steps at the error thresholds.
       const proportionalGain = magnitude < 0.02 ? SYNC.proportionalGainNear
-        : magnitude < 0.06 ? SYNC.proportionalGainNormal : SYNC.proportionalGainRecovery;
+        : magnitude < 0.06 ? SYNC.proportionalGainNear + (magnitude - 0.02) / 0.04 *
+          (SYNC.proportionalGainNormal - SYNC.proportionalGainNear)
+        : SYNC.proportionalGainNormal + Math.min(1, (magnitude - 0.06) / 0.06) *
+          (SYNC.proportionalGainRecovery - SYNC.proportionalGainNormal);
       const correction = clamp(-proportionalGain * error - SYNC.integralGain * this.integral,
         -SYNC.maxRateDelta, SYNC.maxRateDelta);
       this.commanded = 1 + correction;
@@ -198,8 +236,11 @@
     SYNC,
     ClockEstimator,
     PhaseController,
+    SyncStateMachine,
+    acceptPlaybackUpdate,
     outputLeadMs,
     shouldHardResync,
+    scheduledAudioTime,
     timelinePosition,
   });
 })();

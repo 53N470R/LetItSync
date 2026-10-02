@@ -5,7 +5,17 @@ import { runInNewContext } from 'node:vm';
 
 const sandbox = {};
 runInNewContext(readFileSync(new URL('../public/sync/core.js', import.meta.url), 'utf8'), sandbox);
-const { ClockEstimator, PhaseController, SYNC, outputLeadMs, shouldHardResync, timelinePosition } = sandbox.SyncCore;
+const { ClockEstimator, PhaseController, SYNC, SyncStateMachine, acceptPlaybackUpdate,
+  outputLeadMs, scheduledAudioTime, shouldHardResync, timelinePosition } = sandbox.SyncCore;
+
+test('synchronization state machine permits the playback lifecycle and rejects invalid states', () => {
+  const state = new SyncStateMachine();
+  for (const next of ['LOADING', 'BUFFERING', 'READY', 'WAITING_FOR_START', 'ACQUIRING_LOCK', 'LOCKED', 'RECOVERING', 'ACQUIRING_LOCK']) {
+    assert.equal(state.transition(next), true, next);
+  }
+  assert.equal(state.transition('NOT_A_STATE'), false);
+  assert.equal(state.state, 'ACQUIRING_LOCK');
+});
 
 test('clock estimator rejects slow asymmetric samples and slews later changes', () => {
   const clock = new ClockEstimator();
@@ -51,6 +61,17 @@ test('audible target uses reported output latency without adding an unrelated au
 test('future shared starts remain negative so clients wait instead of playing immediately', () => {
   const playback = { playing: true, startedAt: 2500, pos: 0 };
   assert.equal(timelinePosition(playback, 1000, 50), -1.45);
+});
+
+test('stale playback generations cannot overwrite the current timeline', () => {
+  assert.equal(acceptPlaybackUpdate({ generation: 4 }, { generation: 3 }, 'same', 'same'), false);
+  assert.equal(acceptPlaybackUpdate({ generation: 4 }, { generation: 4 }, 'same', 'same'), true);
+  assert.equal(acceptPlaybackUpdate({ generation: 4 }, { generation: 1 }, 'old', 'new'), false);
+});
+
+test('audio gate schedules the acoustic edge on the audio clock', () => {
+  assert.equal(scheduledAudioTime(20, 5500, 5000), 20.5);
+  assert.equal(scheduledAudioTime(20, 4800, 5000), 20);
 });
 
 function simulate(initialError, { seconds = 60, drift = 0, jitter = () => 0, startupSeconds = 0 } = {}) {

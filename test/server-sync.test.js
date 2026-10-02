@@ -93,12 +93,63 @@ test('automatic song transitions do not add a fixed gap between tracks', async (
     await nextState((message) => message.current == null);
 
     ws.send(JSON.stringify({ type: 'cmd', action: 'play' }));
-    const first = await nextState((message) => message.current?.songId === 'a');
+    const preparing = await nextState((message) => message.current?.songId === 'a' && message.playback.preparing);
+    ws.send(JSON.stringify({ type: 'ready', generation: preparing.playback.generation }));
+    const first = await nextState((message) => message.current?.songId === 'a' && message.playback.playing);
     ws.send(JSON.stringify({ type: 'cmd', action: 'ended', qid: first.current.qid }));
     const second = await nextState((message) => message.current?.songId === 'b');
 
     const lead = second.playback.startedAt - Date.now();
     assert.ok(Math.abs(lead) <= 200, `automatic transition added ${Math.round(lead)} ms of fixed delay`);
+  } finally {
+    if (ws?.readyState === WebSocket.OPEN) ws.close();
+    child.kill();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('playback waits for current-generation readiness and versions major transitions', async () => {
+  const port = await freePort();
+  const dataDir = path.join(tmpdir(), `letitsync-ready-${process.pid}-${Date.now()}`);
+  const roomDir = path.join(dataDir, 'rooms', 'READY1');
+  await mkdir(roomDir, { recursive: true });
+  await writeFile(path.join(roomDir, 'room.json'), JSON.stringify({
+    code: 'READY1',
+    library: [{ id: 'a', title: 'One', file: 'aaaaaaaaaaaa.mp3', duration: 60 }],
+    queue: [{ qid: 'qa', songId: 'a', by: 'test' }],
+    history: [], current: null,
+    playback: { playing: false, startedAt: 0, pos: 0, generation: 0 },
+  }));
+
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: new URL('..', import.meta.url),
+    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let ws;
+  try {
+    await waitForOutput(child, 'Songs and rooms are stored in');
+    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?room=READY1&name=Tester&cid=test&sid=ready&device=Test`);
+    await new Promise((resolve, reject) => ws.once('open', resolve).once('error', reject));
+    const nextState = stateReader(ws);
+    await nextState((message) => message.current == null);
+
+    ws.send(JSON.stringify({ type: 'cmd', action: 'play' }));
+    const preparing = await nextState((message) => message.current?.songId === 'a' && message.playback.preparing);
+    assert.equal(preparing.playback.playing, false);
+    assert.ok(preparing.playback.generation > 0);
+
+    ws.send(JSON.stringify({ type: 'ready', generation: preparing.playback.generation - 1 }));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    ws.send(JSON.stringify({ type: 'ready', generation: preparing.playback.generation }));
+    const playing = await nextState((message) => message.playback.playing);
+    assert.equal(playing.playback.generation, preparing.playback.generation);
+    assert.ok(playing.playback.startedAt - Date.now() >= 400);
+
+    ws.send(JSON.stringify({ type: 'cmd', action: 'pause' }));
+    const paused = await nextState((message) => !message.playback.playing && !message.playback.preparing &&
+      message.playback.generation > playing.playback.generation);
+    assert.ok(paused.playback.generation > playing.playback.generation);
   } finally {
     if (ws?.readyState === WebSocket.OPEN) ws.close();
     child.kill();

@@ -34,6 +34,7 @@ const fmt = (sec) => {
 // Recent sync events for the debug report (/api/rooms/<code>/debug). Not shown anywhere.
 const dbgEvents = [];
 const note = (type, v = null) => { dbgEvents.push([performance.now(), type, v]); if (dbgEvents.length > 20) dbgEvents.shift(); };
+const DEBUG_SYNC = new URLSearchParams(location.search).has('syncDebug');
 const hue = (str) => { let h = 0; for (const ch of String(str)) h = (h * 31 + ch.codePointAt(0)) % 360; return h; };
 
 const svg = (d, fill = false) => fill
@@ -87,7 +88,7 @@ const S = {
   code: null, ws: null, connected: false, you: null, retry: 0, retryTimer: null,
   library: [], libMap: new Map(),
   queue: [], history: [], current: null,
-  playback: { playing: false, startedAt: 0, pos: 0 },
+  playback: { playing: false, preparing: false, startedAt: 0, pos: 0, generation: 0 },
   members: [],
   tab: store.get('tab', 'queue'),
   search: '', qsearch: '', sort: store.get('sort', 'new'), openSong: null,
@@ -153,6 +154,7 @@ function silentWavUrl() {
 const SILENT = silentWavUrl();
 const Player = {
   a: new Audio(),
+  gate: null,
   unlocked: false, unlocking: false,
   enabled: true,
   manual: store.get('offset', 0),       // ms; + means this device plays further ahead
@@ -170,11 +172,16 @@ const Player = {
   // longer window and correct gently instead of chasing every jump.
   noise: 0, tolerance: 0, lastRateChange: 0, lastControlAt: 0,
   phase: new SyncCore.PhaseController(),
+  machine: new SyncCore.SyncStateMachine(), syncState: 'IDLE',
+  generation: -1, readyGeneration: -1, rawErr: null, acquisitionPending: true,
+  recoveryTimer: null,
   jumpFails: 0, // jumps in a row that didn't land; after two, the wait before the next one doubles
   settleSince: 0, moves: [], // see settle()
   early: null, parked: null, // start instant (song position) we started ahead of / parked at
   stats: { jumps: 0, stalls: 0 }, // counted for the debug report only
   preloaded: new Set(), durSent: new Set(), errShown: new Set(),
+
+  state(next) { if (this.machine.transition(next)) this.syncState = next; },
 
   adj() { return (this.manual + (this.autoLat ? this.outLat : 0)) / 1000; },
   desired() {
@@ -183,8 +190,8 @@ const Player = {
     const p = S.playback;
     // `start` is where the song (re)starts: 0 for a new song, the resume/seek point otherwise.
     return p.playing
-      ? { song: s, playing: true, pos: SyncCore.timelinePosition(p, Clock.now(), this.manual + (this.autoLat ? this.outLat : 0)), start: p.pos || 0 }
-      : { song: s, playing: false, pos: p.pos };
+      ? { song: s, playing: true, pos: SyncCore.timelinePosition(p, Clock.now(), this.manual + (this.autoLat ? this.outLat : 0)), start: p.pos || 0, generation: p.generation || 0 }
+      : { song: s, playing: false, preparing: !!p.preparing, pos: p.pos, generation: p.generation || 0 };
   },
   target(d) { return d.playing ? SyncCore.timelinePosition(S.playback, Clock.now(), this.manual + (this.autoLat ? this.outLat : 0)) : d.pos; },
   setTime(t) { try { this.a.currentTime = Math.max(0, t); } catch { /* not seekable yet */ } },
@@ -237,7 +244,9 @@ const Player = {
   },
 
   stop() {
+    clearTimeout(this.recoveryTimer); this.recoveryTimer = null;
     if (this.hold) { this.hold = false; this.quiet(false); }
+    this.gate?.release();
     this.clearStart();
     if (!this.a.paused) this.a.pause();
     this.err = null; this.errs = [];
@@ -245,11 +254,13 @@ const Player = {
 
   load(d) {
     note('load');
+    this.gate?.release();
     this.early = this.parked = null;
     this.clearStart();
     this.songKey = d.song.id;
     this.errs = []; this.err = null; this.calib = null; this.correcting = false;
     this.phase.reset(); this.lastControlAt = 0;
+    this.state('LOADING'); this.readyGeneration = -1;
     this.a.src = mediaUrl(d.song);
     this.a.playbackRate = 1;
     this.a.load();
@@ -257,6 +268,8 @@ const Player = {
 
   play(calib) {
     this.settle(); this.calib = calib; this.correcting = false;
+    this.state('ACQUIRING_LOCK');
+    this.acquisitionPending = true;
     const now = performance.now();
     this.holdUntil = now + 350;
     this.startupUntil = now + 2000;
@@ -278,20 +291,56 @@ const Player = {
     this.play(a.readyState >= 3 ? 'startLead' : null);
   },
 
+  reportReady(d) {
+    if (!d.preparing || !Clock.ready || !this.unlocked || this.a.seeking ||
+        this.readyGeneration === d.generation || this.a.readyState < 3 || S.ws?.readyState !== 1) return;
+    const a = this.a;
+    let buffered = 0;
+    for (let i = 0; i < a.buffered.length; i++) {
+      if (a.buffered.start(i) <= d.pos && a.buffered.end(i) > d.pos)
+        buffered = a.buffered.end(i) - d.pos;
+    }
+    if (buffered < Math.min(1.5, Math.max(0.1, (a.duration || Infinity) - d.pos))) return;
+    this.readyGeneration = d.generation;
+    S.ws.send(JSON.stringify({ type: 'ready', generation: d.generation }));
+    this.state('READY');
+  },
+
   tick() {
     if (this.unlocking) return;
     const a = this.a;
     const d = this.desired();
-    if (!d || !this.enabled || !S.code) { this.stop(); return; }
+    if (!d || !this.enabled || !S.code) { this.stop(); this.state('IDLE'); return; }
     if (this.songKey !== d.song.id) this.load(d);
-    if (!Clock.ready || a.readyState < 1) return;
+    if (this.generation !== d.generation) {
+      clearTimeout(this.recoveryTimer); this.recoveryTimer = null;
+      this.gate?.release(); this.unquietOnSeek = false; this.quiet(false);
+      this.generation = d.generation;
+      this.acquisitionPending = true;
+      this.phase.reset(); this.errs = []; this.err = this.rawErr = null;
+      this.lastControlAt = 0; this.clearStart(); this.early = this.parked = null;
+      this.setRate(1);
+    }
+    if (d.preparing) {
+      this.gate?.release();
+      this.state(a.readyState >= 3 ? 'READY' : 'BUFFERING');
+      if (document.hidden && this.unlocked && this.keepAwake) {
+        this.reportReady(d); this.keepAlive(d, d.pos); this.state('SUSPENDED'); return;
+      }
+      if (!a.paused) a.pause();
+      if (a.readyState >= 1 && !a.seeking && Math.abs(a.currentTime - d.pos) > 0.05) this.setTime(d.pos);
+      this.reportReady(d);
+      return;
+    }
+    if (!Clock.ready || a.readyState < 1) { this.state('BUFFERING'); return; }
 
     const now = d.playing ? this.target(d) : d.pos;
     const waiting = !d.playing || now < d.start; // paused, or before a shared (re)start instant
-    if (document.hidden && this.unlocked && waiting && this.keepAwake) { this.keepAlive(d, now); return; }
+    if (document.hidden && this.unlocked && waiting && this.keepAwake) { this.keepAlive(d, now); this.state('SUSPENDED'); return; }
     if (this.hold) this.endHold(now, waiting);
 
     if (!d.playing) {
+      this.gate?.release(); this.state('IDLE');
       this.clearStart(); this.early = this.parked = null;
       if (!a.paused) a.pause();
       if (!a.seeking && Math.abs(a.currentTime - d.pos) > 0.3) this.setTime(d.pos);
@@ -304,9 +353,11 @@ const Player = {
     if (pos >= dur - 0.03) return; // let it finish naturally
 
     if (pos < d.start) { // before the shared (re)start instant: park at the start point, then start precisely
+      this.state('WAITING_FOR_START');
       // fireStart started the sound early, by as long as this phone takes to make it heard: let it
       // run. Pausing it again here restarted it over and over until the shared instant.
       if (this.early === d.start && !a.paused) { this.err = null; return; }
+      this.gate?.arm(d.generation, S.playback.startedAt + d.start * 1000 - this.adj() * 1000, Clock.now());
       if (!a.paused) a.pause();
       // Park with one seek. Some phones report a slightly different spot after it, and seeking
       // again on every check turned into a storm of seeks (fireStart corrects the spot anyway).
@@ -327,6 +378,7 @@ const Player = {
         if (performance.now() - this.lastTry < 4000) return;
         this.lastTry = performance.now();
       }
+      this.state('ACQUIRING_LOCK');
       this.setTime(pos + this.seekLead + this.startLead);
       note('resume', a.readyState);
       this.play('seekLead');
@@ -338,8 +390,14 @@ const Player = {
     this.lastControlAt = t;
     if (a.seeking || t < this.holdUntil) return;
     if (!this.settled(t)) return;
+    if (this.acquisitionPending) {
+      // Start the acquisition window from usable audio measurements, not play() buffering time.
+      this.startupUntil = t + 2500;
+      this.acquisitionPending = false;
+    }
 
     const e = a.currentTime - pos; // + = we are ahead of the room
+    this.rawErr = e;
     this.errs.push(e);
     if (this.errs.length > 20) this.errs.shift();
     const buffered = a.buffered.length
@@ -373,6 +431,13 @@ const Player = {
     this.err = result.filtered;
     this.noise = result.noise;
     this.tolerance = Math.max(SyncCore.SYNC.deadbandSeconds, Math.min(0.03, result.noise * 2.5));
+    this.state(result.state);
+    if (DEBUG_SYNC) console.debug('[SYNC]', {
+      phaseMs: Math.round(e * 1000), filteredMs: Math.round((result.filtered || 0) * 1000),
+      rate: result.rate, commandedRate: result.commanded, rttMs: Clock.rtt,
+      clockOffsetMs: Clock.offset, outputCompensationMs: this.manual + (this.autoLat ? this.outLat : 0),
+      hardResyncs: this.stats.jumps, state: this.syncState, confidence: result.confidence,
+    });
     if (result.hardResync) { this.jumpTo(pos); return; }
     this.correcting = Math.abs(result.rate - 1) > 0.0004;
     this.setRate(result.rate);
@@ -402,11 +467,19 @@ const Player = {
 
   jumpTo(pos) {
     this.stats.jumps++; note('jump', this.err == null ? null : Math.round(this.err * 1000));
+    this.state('RECOVERING'); this.unquietOnSeek = true;
     this.setRate(1);
-    this.setTime(pos + this.seekLead);
     const t = performance.now();
-    this.lastSeek = t;
-    this.holdUntil = t + 500;
+    const generation = this.generation;
+    const seek = () => {
+      this.recoveryTimer = null;
+      if (generation !== this.generation || !this.desired()?.playing) return;
+      this.setTime(this.target(this.desired()) + this.seekLead);
+      this.lastSeek = performance.now();
+    };
+    if (this.gate?.fadeTo(0, 0.03)) this.recoveryTimer = setTimeout(seek, 30);
+    else { this.quiet(true); seek(); }
+    this.holdUntil = t + 800;
     this.errs = []; this.calib = 'seekLead';
     this.phase.reset(t);
   },
@@ -420,6 +493,8 @@ const Player = {
   unlock() {
     if (this.unlocked || this.unlocking || !this.enabled) return;
     this.unlocking = true;
+    if (!this.gate) this.gate = new SyncAudioGate(this.a);
+    this.gate.unlock();
     measureLatency();
     const a = this.a;
     const d = this.desired();
@@ -468,7 +543,11 @@ Player.a.addEventListener('ended', () => {
   if (S.current && Player.songKey === S.current.songId) cmd('ended', { qid: S.current.qid });
 });
 // After returning from the inaudible keep-alive, the sound comes back once the jump has landed.
-Player.a.addEventListener('seeked', () => { if (Player.unquietOnSeek) { Player.unquietOnSeek = false; if (!Player.hold) Player.quiet(false); } });
+Player.a.addEventListener('seeked', () => {
+  if (!Player.unquietOnSeek) return;
+  Player.unquietOnSeek = false;
+  if (!Player.hold) { Player.gate?.fadeTo(1, 0.04); Player.quiet(false); }
+});
 Player.a.addEventListener('loadedmetadata', () => {
   const s = currentSong();
   if (s && Player.songKey === s.id && !s.duration && Number.isFinite(Player.a.duration) && !Player.durSent.has(s.id)) {
@@ -509,6 +588,8 @@ let latencyContext = null;
 let latencyGeneration = 0;
 async function measureLatency(recreate = false) {
   const generation = ++latencyGeneration;
+  const previousLead = Player.outLat;
+  const wasKnown = Player.outputKnown;
   const C = window.AudioContext || window.webkitAudioContext;
   if (recreate) {
     Player.outLat = 0;
@@ -523,12 +604,17 @@ async function measureLatency(recreate = false) {
     return;
   }
   try {
-    if (recreate && latencyContext) {
+    const gatedContext = Player.gate?.context;
+    if (recreate && latencyContext && latencyContext !== gatedContext) {
       const old = latencyContext;
       latencyContext = null;
       old.close().catch(() => {});
     }
-    if (!latencyContext || latencyContext.state === 'closed') {
+    if (gatedContext && gatedContext.state !== 'closed') {
+      if (latencyContext && latencyContext !== gatedContext) latencyContext.close().catch(() => {});
+      latencyContext = gatedContext;
+    }
+    else if (!latencyContext || latencyContext.state === 'closed') {
       const options = { latencyHint: 'interactive' };
       if (Player.a.sinkId && 'sinkId' in C.prototype) options.sinkId = Player.a.sinkId;
       latencyContext = new C(options);
@@ -536,9 +622,11 @@ async function measureLatency(recreate = false) {
     await latencyContext.resume().catch(() => {});
     await new Promise((resolve) => setTimeout(resolve, 300));
     if (generation !== latencyGeneration) return;
-    const lead = SyncCore.outputLeadMs(latencyContext);
-    const previousLead = Player.outLat;
-    const wasKnown = Player.outputKnown;
+    // Include graph latency only when this context actually renders the media element.
+    const reported = SyncCore.outputLeadMs(latencyContext);
+    const graphLead = gatedContext === latencyContext && Number.isFinite(latencyContext.baseLatency)
+      ? latencyContext.baseLatency * 1000 : 0;
+    const lead = reported == null ? null : Math.round(reported + graphLead);
     if (lead != null) {
       Player.outLat = lead;
       Player.outputKnown = true;
@@ -546,7 +634,13 @@ async function measureLatency(recreate = false) {
       Player.outLat = 0;
       Player.outputKnown = false;
     }
-    if (Player.outLat !== previousLead || Player.outputKnown !== wasKnown) Player.phase.reset();
+    if (Player.outLat !== previousLead || Player.outputKnown !== wasKnown) {
+      Player.phase.reset();
+      if (Math.abs(Player.outLat - previousLead) >= 30) {
+        Player.acquisitionPending = true;
+        Player.calib = null;
+      }
+    }
     renderTune();
   } catch { /* ignore */ }
 }
@@ -575,8 +669,8 @@ function connect() {
   const q = new URLSearchParams({ room: S.code, name: S.name, cid, sid: PAGE_ID, device: deviceName() });
   const ws = new WebSocket(`${proto}://${location.host}/ws?${q}`);
   S.ws = ws;
-  ws.onopen = () => { S.connected = true; S.retry = 0; Clock.burst(12); renderConn(); sendStatus(); };
-  ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } onMessage(m); };
+  ws.onopen = () => { S.connected = true; S.retry = 0; Player.readyGeneration = -1; Clock.burst(12); renderConn(); sendStatus(); Player.tick(); };
+  ws.onmessage = (e) => { if (S.ws !== ws) return; let m; try { m = JSON.parse(e.data); } catch { return; } onMessage(m); };
   ws.onclose = (e) => {
     if (S.ws !== ws) return;
     S.connected = false; renderConn();
@@ -588,7 +682,12 @@ function connect() {
 function onMessage(m) {
   switch (m.type) {
     case 'pong': Clock.onPong(m); break;
-    case 'welcome': S.you = m.you; break;
+    case 'welcome':
+      S.you = m.you;
+      // A reconnect may follow a server restart, which establishes a new timeline epoch.
+      S.playback.generation = -1;
+      Player.generation = -1; Player.readyGeneration = -1;
+      break;
     case 'error': {
       const code = S.code;
       if (m.deleted) forgetRoom(code);
@@ -604,8 +703,10 @@ function onMessage(m) {
       break;
     case 'state': {
       const prevQid = S.current?.qid;
+      if (!SyncCore.acceptPlaybackUpdate(S.playback, m.playback, prevQid, m.current?.qid)) break;
       S.queue = m.queue || []; S.history = m.history || [];
-      S.current = m.current || null; S.playback = m.playback || { playing: false, startedAt: 0, pos: 0 };
+      S.current = m.current || null;
+      S.playback = m.playback || { playing: false, preparing: false, startedAt: 0, pos: 0, generation: 0 };
       if (S.current?.qid !== prevQid) onSongChange();
       renderLibrary(); // "Queued" tags and the playing marker depend on the queue
       renderQueue(); renderMini(); renderMembers(); updateMediaSession();
@@ -623,7 +724,7 @@ function onMessage(m) {
 }
 
 function onSongChange() {
-  if (Player.autoTune) { Clock.burst(16, 30); setTimeout(() => Player.relock(), 800); }
+  if (Player.autoTune) Clock.burst(16, 30);
   Player.errs = [];
 }
 
@@ -651,7 +752,11 @@ function syncDebug() {
   return {
     ua: navigator.userAgent.slice(0, 160), hidden: document.hidden,
     playing: !!d?.playing, paused: a.paused, ready: a.readyState, rate: a.playbackRate,
-    cur: ms(a.currentTime), target: d?.playing ? ms(Player.target(d)) : null, err: ms(Player.err),
+    commandedRate: Player.phase.commanded, state: Player.syncState, confidence: Player.phase.confidence,
+    generation: Player.generation, hardResyncs: Player.stats.jumps,
+    audioContext: Player.gate?.state || 'unavailable',
+    cur: ms(a.currentTime), target: d?.playing ? ms(Player.target(d)) : null,
+    rawPhase: ms(Player.rawErr), filteredPhase: ms(Player.err), err: ms(Player.err),
     noise: ms(Player.noise), noisy: Player.noisy(), tol: ms(Player.tolerance),
     seekLead: ms(Player.seekLead), startLead: ms(Player.startLead), jumpFails: Player.jumpFails,
     manual: Player.manual, autoLat: Player.autoLat, outLat: Player.outputKnown ? Player.outLat : null,
@@ -659,6 +764,7 @@ function syncDebug() {
     raw: Player.errs.slice(-20).map((x) => Math.round(x * 1000)),
     ahead: a.buffered.length ? ms(a.buffered.end(a.buffered.length - 1) - a.currentTime) : null,
     clk: Clock.first == null ? null : Math.round(Clock.offset - Clock.first),
+    clockRaw: clockEstimator.rawOffset, clockFiltered: Clock.offset,
     rtts: Clock.samples.slice(-10).map((x) => Math.round(x.rtt)),
     net: navigator.connection ? `${navigator.connection.effectiveType}/${navigator.connection.rtt}/${navigator.connection.downlink}` : null,
     ev: dbgEvents.map(([t, type, v]) => [Math.round((performance.now() - t) / 100) / 10, type, v]),
@@ -666,14 +772,28 @@ function syncDebug() {
 }
 setInterval(() => { Clock.ping(); sendStatus(); }, 2000);
 
+let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (!S.code) return;
   if (document.visibilityState === 'visible') {
     if (S.ws?.readyState !== 1 && S.ws?.readyState !== 0) connect();
+    if (hiddenAt && Date.now() - hiddenAt > 15000) {
+      clockEstimator.reset(); Clock.offset = 0; Clock.rtt = null; Clock.samples = []; Clock.ready = false;
+      Player.phase.reset(); Player.state('SUSPENDED');
+    }
+    Player.gate?.resume();
     Clock.burst(8);
     if (Player.unlocked) measureLatency();
-  }
+  } else hiddenAt = Date.now();
   Player.tick(); // going to the background while paused starts the inaudible keep-alive right away
+});
+window.addEventListener('pagehide', () => { Player.clearStart(); Player.state('SUSPENDED'); });
+window.addEventListener('pageshow', (event) => {
+  if (!event.persisted || !S.code) return;
+  clockEstimator.reset(); Clock.offset = 0; Clock.rtt = null; Clock.samples = []; Clock.ready = false;
+  Player.phase.reset(); Player.state('SUSPENDED'); Player.gate?.resume(); Clock.burst(8);
+  if (S.ws?.readyState !== 1 && S.ws?.readyState !== 0) connect();
+  Player.tick();
 });
 // Mobile data drops and comes back often on the road: reconnect as soon as it's back.
 window.addEventListener('online', () => { if (S.code && S.ws?.readyState !== 1 && S.ws?.readyState !== 0) connect(); });

@@ -1,4 +1,4 @@
-const BACKEND_PATHS = ['/api/', '/healthz', '/ws'];
+const BACKEND_PATHS = ['/api/', '/healthz', '/ws', '/media/', '/cover/', '/r/'];
 
 function isBackendRequest(url) {
   return BACKEND_PATHS.some((path) => url.pathname === path || url.pathname.startsWith(path));

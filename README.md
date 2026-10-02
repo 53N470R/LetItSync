@@ -16,14 +16,16 @@ Listen to music with friends on different phones and computers, in sync.
 
 1. **One clock.** Every device keeps pinging the server and estimates the server's clock from the fastest round trips. The error is usually 1–5 ms.
 2. **One timeline per room.** When a song starts, the server says: "position 0:00 of this song plays at server time T." Pause, resume, seek and skip all just publish a new T.
-3. **Phase lock.** Every 100 ms each device compares where its audio really is with where it should be.
-   - Small errors are fixed by changing playback speed very slightly (at most 5%, with the pitch kept the same), so you don't hear a jump.
-   - Big errors (over 120 ms) are fixed with a seek.
+3. **Phase lock.** Every 500 ms each device filters playback phase error and feeds a PI controller.
+   - Rate correction is bounded to ±1.2% and slewed at 0.3 percentage points per second, with pitch preservation where supported.
+   - Startup/output-route acquisition may use one guarded recovery above 120 ms; steady playback only seeks for sustained errors above 500 ms with a 15-second cooldown.
    - Each device learns its own start and seek delays, so jumps land on time.
 4. **Auto-tune after every song** re-measures the clock and re-locks playback.
 5. **Speaker delay.** Browsers that report their audio output delay get it compensated automatically. For everything else, such as Bluetooth speakers that add 100–300 ms, use the **manual tune** slider. It's saved per device.
 
-In testing, two devices stayed within about 3 ms on average of each other. The worst moments were about 10 ms at the instant a song starts, versus the roughly 20–30 ms it takes for an echo to be noticeable.
+Playback transitions carry generations and use a bounded readiness barrier before a future shared start. Late clients join the current timeline. Desktop audio uses an AudioContext gain gate; mobile retains media-element playback for background support. Debug telemetry is available through the existing room debug endpoint and `?syncDebug`.
+
+Reported output latency is compensated separately from drift and manual presets. Browsers cannot discover every Bluetooth device's acoustic delay; unreported delay still requires the existing manual calibration. Physical alignment requires measurement on the connected devices.
 
 ## Tips
 

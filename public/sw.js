@@ -1,7 +1,7 @@
 // Caches the app shell so LetItSync opens instantly and installs as an app.
 // Music, covers, API calls and the live socket always go to the network.
-const CACHE = 'letitsync-v30';
-const SHELL = ['/', '/app.css', '/depth.css', '/sync/core.js', '/app.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];
+const CACHE = 'letitsync-v31';
+const SHELL = ['/', '/app.css', '/depth.css', '/sync/core.js', '/sync/audio-gate.js', '/app.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
