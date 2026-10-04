@@ -2,7 +2,7 @@
 
 Different devices. One shared soundtrack.
 
-React/Vite music rooms with an Express/WebSocket authority, manual output compensation, readiness barriers and smooth playback-rate correction. The existing UI is preserved. Version 1.7.3 closes follow-up security findings in invitation rate limits, private response caching and malformed media parsing.
+React/Vite music rooms with an Express/WebSocket authority, manual output compensation, readiness barriers and smooth playback-rate correction. Version 1.7.4 adds automatic bulk uploads in batches bounded by bytes and file count, preserving the existing UI, synchronization and 1.7.3 security hardening.
 
 ## Local development
 
@@ -24,11 +24,13 @@ Create a **Web Service**, use Node 22 and one instance, and set:
 
 | Setting | Value |
 | --- | --- |
-| Build | `npm ci && npm run build` |
+| Build | `npm run build` |
 | Start | `npm start` |
 | Health check | `/healthz` |
 | Port | Provider `PORT`; fallback 3000 |
 | Working directory | Project root containing `package.json` |
+
+Voroa installs dependencies before running the build command. Do not repeat `npm ci` in that command: it conflicts with Voroa's dependency cache. Locally, or on hosts without automatic installation, install with `npm ci --include=dev` before `npm run build`.
 
 See Voroa's [Node deployment](https://getvoroa.com/docs/deploy-nodejs/), [environment](https://getvoroa.com/docs/environment-variables/), [WebSocket](https://getvoroa.com/docs/websockets/) and optional [Docker](https://getvoroa.com/docs/docker/) documentation. The server binds `0.0.0.0`; set the final public domain before setting `APP_ORIGIN`. The included Dockerfile runs as a non-root user.
 
@@ -52,6 +54,10 @@ Use a fresh Supabase `sb_secret_` key. The historical variable name also accepts
 `DATA_DIR` must be writable and is only staging in Supabase mode; if omitted, `TMP_DIR` or the OS temp directory supplies staging. `APP_ORIGIN` has a compatible `PUBLIC_URL` alias, but both cannot differ. Authenticated audio/artwork requests receive signed downloads with a 300-second token lifetime. New audio/artwork objects explicitly use `Cache-Control: private, no-store, max-age=0`. Missing origin/credentials/schema, unsupported settings or a public bucket fail startup. `/healthz` reports process liveness; `/readyz` reports persistence readiness (503 during storage outages/shutdown) without any external request per probe.
 
 `.env.example` lists optional limits: 2 uploads globally/1 per room/1 per IP, 200 MiB per batch, 1,000 rooms, 300 WebSockets, 5,000 combined audio/artwork/pending objects, 10,000 saved participants, 7-day sessions. The upload deadline defaults to 300 seconds and is configurable from 60–900 via `UPLOAD_TIMEOUT_SECONDS`; small JSON requests have a separate 10-second deadline. Keep limits within host/provider capacity. `MAX_UPLOAD_MB` is an integer, at most 50 in Supabase mode. The SQL bucket defaults to 25 MiB; adjust it if changing the app limit.
+
+Select the entire music collection once: the browser sends sequential requests of at most 20 files and about 32 MiB, with one progress indicator. Oversized requests are split automatically, rate limits are respected, and leaving the room cancels queued uploads. Connection/server failures are not replayed automatically because the songs may already have been saved. Rejected files and partial success are reported.
+
+Bulk selections still respect storage quotas. `MAX_ROOM_MB=200` holds at most 200 MiB of audio and artwork in that room regardless of batch size. For a larger 90-song library, set `MAX_ROOM_MB=700` in the host's runtime environment if the collection fits that size, while retaining `MAX_UPLOAD_MB=25` and `MAX_LIBRARY_MB=800`. The 800 MiB limit covers all rooms, artwork and pending deletions; do not raise it without checking provider capacity. The app allows at most 500 tracks per room.
 
 Leave `TRUST_PROXY` empty unless the proxy's source IPs/CIDRs and forwarding-header behavior are verified. Only explicit addresses/ranges are accepted; never `true`, hop counts or universal ranges. Otherwise forwarded IPs are ignored and clients behind one proxy share the rate budget. [Express explains this trust boundary](https://expressjs.com/en/guide/behind-proxies/). Do not invent provider ranges.
 

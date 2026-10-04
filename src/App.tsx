@@ -8,6 +8,7 @@ import { build, buildLabel } from './build.js';
 import { Logo3D } from './Logo3D.js';
 import { PrivateArtwork, clearArtwork } from './private-artwork.js';
 import { readPreference as read, writePreference as write } from './preferences.js';
+import { uploadSelection, UploadRequestError, retryAfter, type UploadResult } from './uploads.js';
 
 const PRESETS = [
   { id: 'speaker', label: 'Device speaker', icon: Smartphone, latency: 0 },
@@ -68,6 +69,7 @@ export function App() {
   const engine = useRef<PlaybackEngine | null>(null);
   const uploader = useRef<HTMLInputElement>(null);
   const xhrs = useRef(new Set<XMLHttpRequest>());
+  const uploadController = useRef<AbortController | null>(null);
   const currentSession = useRef(session);
   currentSession.current = session;
   useEffect(() => { document.documentElement.dataset.theme = theme; write('letitsync-theme', theme); }, [theme]);
@@ -91,6 +93,7 @@ export function App() {
     if (!output) { setPanel('settings'); setOutputDraft({ preset: 'speaker', latencyMs: 0 }); }
     return () => {
       document.removeEventListener('pointerdown', wake, true); document.removeEventListener('keydown', wake, true);
+      uploadController.current?.abort(); uploadController.current = null;
       for (const xhr of xhrs.current) xhr.abort(); xhrs.current.clear();
       player.dispose(); conn.dispose(); connection.current = null; engine.current = null;
       setConnected(false); setMetrics(null); setRoom(null); setUploadProgress(null);
@@ -164,31 +167,36 @@ export function App() {
     } catch (e) { if ((e as Error).name !== 'AbortError') setToast(`Your room code is ${room.code}. Share it with a friend.`); }
   };
   const uploadFiles = async (files: FileList | null) => {
-    if (!files?.length || !session || uploadProgress !== null) return;
-    const originSession = session; const list = Array.from(files); let uploaded = 0;
+    if (!files?.length || !session || uploadProgress !== null || uploadController.current) return;
+    const originSession = session, controller = new AbortController(); uploadController.current = controller;
     setUploadProgress(0);
     try {
-      for (let offset = 0; offset < list.length; offset += 20) {
-        const batch = list.slice(offset, offset + 20); const data = new FormData(); for (const file of batch) data.append('audio', file);
-        const result = await new Promise<{ uploaded: number; rejected: string[] }>((resolve, reject) => {
+      const result = await uploadSelection(Array.from(files), (batch, progress) => {
+        const data = new FormData(); for (const file of batch) data.append('audio', file);
+        return new Promise<UploadResult>((resolve, reject) => {
           const xhr = new XMLHttpRequest(); xhrs.current.add(xhr);
           xhr.open('POST', `/api/rooms/${originSession.code}/tracks`); xhr.setRequestHeader('Authorization', `Bearer ${originSession.token}`);
-          xhr.upload.onprogress = event => { if (event.lengthComputable) setUploadProgress(Math.round((offset + batch.length * event.loaded / event.total) / list.length * 100)); };
+          xhr.upload.onprogress = event => { if (event.lengthComputable) progress(event.loaded / event.total); };
           xhr.onload = () => {
             xhrs.current.delete(xhr);
-            try { const response = JSON.parse(xhr.responseText); xhr.status >= 200 && xhr.status < 300 ? resolve(response) : reject(new Error(response.error || 'Upload failed.')); }
-            catch { reject(new Error('The upload failed. Try a smaller batch.')); }
+            let response: (UploadResult & { error?: string }) | undefined;
+            try { response = JSON.parse(xhr.responseText); } catch { /* Proxies may return HTML for 413/429. */ }
+            if (response && ((xhr.status >= 200 && xhr.status < 300) || (xhr.status === 400 && response.uploaded === 0 && Array.isArray(response.rejected)))) resolve(response);
+            else reject(new UploadRequestError(response?.error || (xhr.status === 413 ? 'Upload request too large.' : `Upload failed (HTTP ${xhr.status}). Check the library before retrying.`), xhr.status, retryAfter(xhr.getResponseHeader('Retry-After'))));
           };
-          xhr.onerror = () => { xhrs.current.delete(xhr); reject(new Error('Connection interrupted during upload.')); };
+          xhr.onerror = () => { xhrs.current.delete(xhr); reject(new Error('Connection interrupted during upload. Check the library before retrying.')); };
           xhr.onabort = () => { xhrs.current.delete(xhr); reject(new DOMException('Cancelled', 'AbortError')); };
           xhr.send(data);
         });
-        uploaded += result.uploaded;
-        if (result.rejected.length) setToast(result.rejected.join(' · '));
-      }
-      if (currentSession.current === originSession) setToast(`${uploaded} ${uploaded === 1 ? 'track' : 'tracks'} added for everyone in the room.`);
-    } catch (e) { if ((e as Error).name !== 'AbortError') setToast((e as Error).message); }
-    finally { if (currentSession.current === originSession) setUploadProgress(null); if (uploader.current) uploader.current.value = ''; }
+      }, { signal: controller.signal, onProgress: value => { if (currentSession.current === originSession) setUploadProgress(value); } });
+      if (currentSession.current === originSession) setToast(result.rejected.length
+        ? `${result.uploaded} tracks added. ${result.rejected.length} could not be uploaded. ${result.rejected[0]}`
+        : `${result.uploaded} ${result.uploaded === 1 ? 'track' : 'tracks'} added for everyone in the room.`);
+    } catch (e) { if ((e as Error).name !== 'AbortError' && currentSession.current === originSession) setToast((e as Error).message); }
+    finally {
+      if (uploadController.current === controller) uploadController.current = null;
+      if (currentSession.current === originSession) { setUploadProgress(null); if (uploader.current) uploader.current.value = ''; }
+    }
   };
   const current = room?.tracks.find(t => t.id === room.timeline.trackId);
   const playing = room?.timeline.status === 'playing' || room?.timeline.status === 'preparing';

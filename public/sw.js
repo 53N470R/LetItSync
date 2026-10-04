@@ -1,5 +1,5 @@
 // Network-only navigation with a public offline fallback. No private responses are cached.
-const CACHE = 'letitsync-v1.7.3';
+const CACHE = 'letitsync-v1.7.4';
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', event => event.waitUntil((async () => {
   const previous = ['blast', 'loop-'].join('');
