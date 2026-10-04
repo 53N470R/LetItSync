@@ -1,21 +1,37 @@
 {
   "name": "letitsync",
-  "version": "1.0.0",
-  "description": "Listen to music together, perfectly in sync, on every device.",
+  "version": "1.7.3",
+  "private": true,
   "type": "module",
-  "main": "server.js",
+  "engines": { "node": ">=22.13" },
   "scripts": {
-    "start": "node server.js",
-    "test": "node --test",
-    "icons": "node scripts/make-icons.mjs"
-  },
-  "engines": {
-    "node": ">=18"
+    "dev": "node --env-file-if-exists=.env --import tsx server/index.ts --dev",
+    "build": "node tools/clean-build.mjs && tsc --noEmit && vite build && tsc -p tsconfig.server.json",
+    "start": "node --env-file-if-exists=.env dist/server/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.server.json && node --import tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "express": "^5.2.1",
+    "lucide-react": "^0.468.0",
     "multer": "^2.4.0",
-    "music-metadata": "^11.15.0",
-    "ws": "^8.21.3"
+    "music-metadata": "^11.16.1",
+    "proxy-addr": "^2.0.8",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "strtok3": "10.3.5",
+    "ws": "^8.22.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/multer": "^2.0.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^5.0.4",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.6"
   }
 }

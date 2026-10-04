@@ -1,0 +1,15 @@
+services:
+  letitsync:
+    build: .
+    ports:
+      - "3000:3000"
+    volumes:
+      - letitsync-data:/app/data
+    restart: unless-stopped
+    environment:
+      NODE_ENV: development
+      STORAGE_BACKEND: local
+      DATA_DIR: /app/data
+      PUBLIC_URL: http://localhost:3000
+volumes:
+  letitsync-data:
