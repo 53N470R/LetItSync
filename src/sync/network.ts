@@ -19,13 +19,14 @@ export class RoomConnection {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pinger: ReturnType<typeof setInterval> | null = null;
   private pingId = 0;
+  private lastPingAt = -Infinity;
   private pendingPings = new Map<number, number>();
   private active = false;
   private latencyMs = 0;
   constructor(public session: Session) {}
   connect(): void {
     if (this.disposed) return;
-    this.clock.reset(); this.pendingPings.clear();
+    this.clock.reset(); this.pendingPings.clear(); this.lastPingAt = -Infinity;
     this.pingMs = null;
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
     this.ws = ws;
@@ -37,6 +38,7 @@ export class RoomConnection {
       if (this.disposed || this.ws !== ws) return;
       let message: ServerMessage;
       try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === 'sync-tick') { if (this.connected) this.ping(); return; }
       if (message.type === 'pong') {
         const sent = this.pendingPings.get(message.id);
         if (sent === undefined) return;
@@ -82,7 +84,10 @@ export class RoomConnection {
     };
   }
   private ping(): void {
-    const id = ++this.pingId; const sent = performance.now();
+    const sent = performance.now();
+    // Coalesce server ticks with the local fallback instead of running two ping loops.
+    if (!this.connected || sent - this.lastPingAt < 95) return;
+    this.lastPingAt = sent; const id = ++this.pingId;
     for (const [key, time] of this.pendingPings) if (sent - time > 10_000) this.pendingPings.delete(key);
     this.pendingPings.set(id, sent); this.send({ type: 'ping', id, sent });
   }
@@ -110,7 +115,7 @@ export class RoomConnection {
   }
   recover(resetClock = false): void {
     if (this.connected) {
-      if (resetClock) { this.clock.reset(); this.pendingPings.clear(); }
+      if (resetClock) { this.clock.reset(); this.pendingPings.clear(); this.lastPingAt = -Infinity; }
       this.refreshClock(); this.send({ type: 'get-state' });
     }
     else if (!this.disposed && this.ws?.readyState !== WebSocket.CONNECTING) {

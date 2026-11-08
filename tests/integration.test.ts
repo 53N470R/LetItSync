@@ -93,6 +93,21 @@ test('real HTTP/WS server isolates rooms and handles hostile requests/uploads', 
     assert.equal((await readdir(join(root, '.private-data', 'audio'))).length, 1, 'aborted multipart must leave no partial file');
     assert.equal((await request(`/api/rooms/${a.code}/tracks`, { method: 'POST', headers: authA, body: form })).status, 201, 'upload capacity released after abort');
     const ws = await socket(a);
+    const peerSession = await (await request(`/api/rooms/${a.code}/join`, json({ name: 'Legacy peer' }))).json() as any;
+    const peer = await socket(peerSession);
+    let probeCount = 0; const diagnostics: any[] = [];
+    peer.on('ping', () => probeCount++);
+    ws.on('message', raw => { const message = JSON.parse(String(raw)); if (message.type === 'listeners') diagnostics.push(message); });
+    const liveRoom = await (await request(`/api/rooms/${a.code}`, { headers: authA })).json() as any;
+    ws.send(JSON.stringify({ type: 'report', version: liveRoom.timeline.version, driftMs: null, state: 'waiting', ready: false, watchListeners: true, pingMs: 9999 }));
+    // The peer sends no application ping/report: browser-native pongs must still refresh its ping.
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    assert.ok(probeCount >= 8 && probeCount <= 16, `expected 100ms server probes, received ${probeCount}`);
+    const peerTelemetry = diagnostics.at(-1)?.listeners.find((d: any) => d.id === peerSession.listenerId);
+    const ownTelemetry = diagnostics.at(-1)?.listeners.find((d: any) => d.id === a.listenerId);
+    assert.ok(typeof peerTelemetry?.pingMs === 'number' && peerTelemetry.pingMs < 1000, 'peer ping must not require an application report');
+    assert.ok(typeof ownTelemetry?.pingMs === 'number' && ownTelemetry.pingMs < 1000, 'server timing must replace a client-supplied ping');
+    assert.equal(peerTelemetry.driftMs, null, 'transport ping must not invent an audible drift reading');
     const failure = new WebSocket(url.replace('http', 'ws') + '/ws', { origin: 'https://evil.example' }); sockets.push(failure);
     failure.on('error', () => {}); await new Promise(resolve => failure.once('close', resolve));
     ws.send('null');

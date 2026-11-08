@@ -22,7 +22,11 @@ Generated upload paths never use original filenames. Container/MIME/signature ch
 
 Artwork is room-authenticated and lazily fetched into bounded memory blob URLs. Media Session metadata updates asynchronously without delaying audio. Existing image elements/CSS remain. Browser key migration preserves calibration/session values. The service worker uses network-only navigation with a public offline fallback; it does not cache room, API or media responses. SEO uses the validated public origin, never forwarded Host; private URLs are noindex/no-store. Secret-like VITE names fail build.
 
-Listener ping and estimated drift reports run on the 100 ms control tick. Opening the listener list subscribes to a compact 100 ms WebSocket diagnostics feed; it never includes tracks or re-applies playback snapshots. Reports are join-gated, validated and scoped to the current room; old timeline versions and stale ping samples are ignored. OS media-session position updates remain limited separately.
+Each authenticated socket receives a native WebSocket ping and a lightweight sync tick every 100 ms. Matching native pongs measure each device's RTT on the server, independent of page reports and client versions. Ping freshness and audio-report freshness are tracked separately: a responsive socket may have a current ping while its audio telemetry is unavailable. Probes expire after two seconds; pending probes and timers are cleared when the socket closes. Native frame limits allow the normal probe cadence while remaining bounded.
+
+Server sync ticks prompt the existing four-timestamp clock exchange; local intervals provide a fallback for older servers. A fresh clock reply can drive the playback controller, with local callbacks coalesced to avoid duplicate correction/report ticks. RTT filters and smooth rate limits remain in place; raw RTT is not added to song position a second time. This reduces dependence on background page timers but cannot execute JavaScript in a browser-frozen or OS-suspended page.
+
+Opening the listener list subscribes to a compact 100 ms WebSocket diagnostics feed; it never includes tracks or re-applies playback snapshots. Audio reports remain join-gated, validated and scoped to the current room; old timeline versions are ignored. OS media-session position updates remain limited separately.
 
 ## Modules
 

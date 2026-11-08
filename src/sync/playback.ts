@@ -65,6 +65,7 @@ export class PlaybackEngine {
       if (connection.clock.ready && this.waitingForClock && this.room) {
         this.waitingForClock = false; void this.apply(this.room, true);
       }
+      this.control();
     };
     this.installMediaSession();
   }
@@ -352,7 +353,10 @@ export class PlaybackEngine {
     });
   }
   private control(): void {
-    const at = performance.now(); const elapsed = (at - this.lastControl) / 1000; this.lastControl = at;
+    const at = performance.now();
+    // Fresh network samples also drive correction when mobile intervals are delayed.
+    if (this.disposed || at - this.lastControl < 90) return;
+    const elapsed = (at - this.lastControl) / 1000; this.lastControl = at;
     if (this.enabled && at - this.lastLatencySample >= 1000) this.sampleOutputLatency();
     const t = this.room?.timeline;
     this.metrics.rtt = this.connection.clock.rtt; this.metrics.offset = this.connection.clock.offset;

@@ -108,8 +108,8 @@ test('changing output delay, recovering and correcting drift never interrupt an 
     // Simulate a large timing error without touching the audio stream.
     room.timeline.anchorTime -= 2500;
     const beforeReports = reports.length;
-    for (let i = 0; i < 100; i++) { at += 100; (engine as any).control(); }
-    assert.equal(reports.length - beforeReports, 100, 'publish updated sync diagnostics on every 100ms control tick');
+    for (let i = 0; i < 100; i++) { at += 100; connection.onClock(); }
+    assert.equal(reports.length - beforeReports, 100, 'fresh clock samples must run correction every 100ms even without interval callbacks');
     const correctingRate = audio.playbackRate;
     assert.notEqual(correctingRate, 1);
     engine.setLatency(650);

@@ -19,7 +19,7 @@ export function send(ws: WebSocket, data: ServerMessage | string): void {
     catch { ws.terminate(); }
   }
 }
-interface Device extends Listener { socket: WebSocket | null; lastSeen: number; readyVersion: number; rttMs: number; watchListeners: boolean; reportAt: number | null }
+interface Device extends Listener { socket: WebSocket | null; lastSeen: number; readyVersion: number; rttMs: number; watchListeners: boolean; reportAt: number | null; pingAt: number | null }
 interface Barrier { version: number; participants: Set<string>; ready: Set<string> }
 export class Room {
   devices = new Map<string, Device>();
@@ -76,7 +76,7 @@ export class Room {
     return [...this.devices.values()].filter(d => d.connected).map(d => ({
       id: d.id, name: d.name, connected: d.connected, active: d.active, ready: d.ready, latencyMs: d.latencyMs,
       driftMs: d.reportAt !== null && at - d.reportAt <= 2000 ? d.driftMs : null,
-      pingMs: d.reportAt !== null && at - d.reportAt <= 2000 ? d.pingMs : null, syncState: d.syncState
+      pingMs: d.pingAt !== null && at - d.pingAt <= 2000 ? d.pingMs : null, syncState: d.syncState
     }));
   }
   broadcastDiagnostics(): void {
@@ -100,7 +100,7 @@ export class Room {
     old?.socket?.close(4001, 'Connected in another tab');
     const d: Device = { id: member.id, name: member.name, socket: ws, connected: true, active,
       latencyMs: clamp(Number(latencyMs) || 0, 0, MAX_LATENCY_MS), ready: false, readyVersion: -1, rttMs: 200, driftMs: null, syncState: 'waiting', lastSeen: now(),
-      pingMs: null, watchListeners: false, reportAt: null };
+      pingMs: null, watchListeners: false, reportAt: null, pingAt: null };
     this.devices.set(d.id, d);
     this.barrier?.participants.delete(d.id); this.barrier?.ready.delete(d.id);
     if (active) this.barrier?.participants.add(d.id);

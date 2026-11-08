@@ -14,6 +14,7 @@ test('reconnecting accepts a restart checkpoint with a lower version and ignores
   Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: Socket });
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { protocol: 'https:', host: 'letitsync.example' } });
   t.mock.timers.enable({ apis: ['setInterval'] });
+  let at = 1000; t.mock.method(performance, 'now', () => at);
   const connection = new RoomConnection({ code: 'TEST', token: 'A'.repeat(43), listenerId: 'test', name: 'test' });
   const versions: number[] = []; connection.onRoom = room => versions.push(room.timeline.version);
   try {
@@ -22,11 +23,19 @@ test('reconnecting accepts a restart checkpoint with a lower version and ignores
     first.message('state', 80); first.onclose?.({ code: 4001 });
     assert.deepEqual(versions, [40, 32, 33]); assert.equal(connection.connected, true);
     const before = next.sent.filter(message => message.type === 'ping').length;
-    t.mock.timers.tick(100);
+    at += 100; t.mock.timers.tick(100);
     assert.equal(next.sent.filter(message => message.type === 'ping').length, before + 1, 'measure ping every 100ms');
-    let at = 1000; t.mock.method(performance, 'now', () => at);
+    const beforeServerTick = next.sent.filter(message => message.type === 'ping').length;
+    at += 100;
+    for (let i = 0; i < 20; i++) next.onmessage?.({ data: JSON.stringify({ type: 'sync-tick' }) });
+    assert.equal(next.sent.filter(message => message.type === 'ping').length, beforeServerTick + 1,
+      'server timing keeps sampling without local interval callbacks and coalesces delayed bursts');
+    t.mock.timers.tick(100);
+    assert.equal(next.sent.filter(message => message.type === 'ping').length, beforeServerTick + 1,
+      'the fallback timer must not duplicate a fresh server-driven ping');
     assert.equal(connection.pingMs, null);
     for (const rtt of [120, 500]) {
+      at += 100;
       (connection as any).ping(); const ping = next.sent.at(-1);
       const received = at; at += rtt;
       next.onmessage?.({ data: JSON.stringify({ type: 'pong', id: ping.id, sent: ping.sent, received, serverTime: received }) });

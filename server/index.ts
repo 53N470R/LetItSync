@@ -337,11 +337,33 @@ wss.on('connection', (ws, req) => {
   connectionsByIP.set(ip, (connectionsByIP.get(ip) || 0) + 1);
   let room: Room | undefined; let id = ''; let alive = true; let expiresAt = 0;
   let windowStart = now(); let messageCount = 0;
+  let timing: ReturnType<typeof setInterval> | null = null; let probeId = 0;
+  const probes = new Map<number, number>();
   const joinDeadline = setTimeout(() => { if (!room) ws.close(4000, 'Join required'); }, 10_000);
   ws.on('error', () => {});
-  const frames = new FixedWindowLimiter(10, 1000, 1);
+  const frames = new FixedWindowLimiter(20, 1000, 1);
   ws.on('ping', () => { if (!frames.take('frames')) ws.terminate(); });
-  ws.on('pong', () => { if (!frames.take('frames')) { ws.terminate(); return; } alive = true; const d = room?.devices.get(id); if (d && d.socket === ws) d.lastSeen = now(); });
+  ws.on('pong', data => {
+    if (!frames.take('frames')) { ws.terminate(); return; }
+    alive = true; const d = room?.devices.get(id); const at = now();
+    if (!d || d.socket !== ws) return;
+    d.lastSeen = at;
+    if (data.length !== 4) return;
+    const key = data.readUInt32BE(0), sent = probes.get(key);
+    if (sent === undefined) return;
+    probes.delete(key);
+    if (at - sent > 2000) return;
+    d.pingMs = at - sent; d.pingAt = at; d.rttMs = d.pingMs;
+  });
+  const probe = () => {
+    if (!room || ws.readyState !== 1) return;
+    const at = now();
+    for (const [key, sent] of probes) if (at - sent >= 2000) probes.delete(key);
+    const key = probeId++ >>> 0, payload = Buffer.alloc(4); payload.writeUInt32BE(key);
+    probes.set(key, at);
+    // Browsers answer protocol pings without depending on page timers or report versions.
+    try { ws.ping(payload); send(ws, { type: 'sync-tick' }); } catch { ws.terminate(); }
+  };
   const commands = new FixedWindowLimiter(12, 1000, 1);
   ws.on('message', (raw, binary) => {
     if (ws.readyState !== 1) return;
@@ -357,7 +379,8 @@ wss.on('connection', (ws, req) => {
         const target = rooms.get(message.code); if (!target) throw new Error('Invalid room session.');
         const d = target.attach(ws, message.token, message.latencyMs, Boolean(message.active));
         expiresAt = target.stored.members.find(member => member.id === d.id)!.expiresAt!;
-        room = target; id = d.id; clearTimeout(joinDeadline); return;
+        room = target; id = d.id; clearTimeout(joinDeadline);
+        timing = setInterval(probe, 100); probe(); return;
       }
       if (!room) throw new Error('Join a room first.');
       const d = room.devices.get(id); if (!d || d.socket !== ws) return;
@@ -377,7 +400,7 @@ wss.on('connection', (ws, req) => {
       } else if (message.type === 'device') {
         room.updateDevice(id, Boolean(message.active), message.latencyMs);
       } else if (message.type === 'report') {
-        d.pingMs = message.pingMs ?? null; d.watchListeners = Boolean(message.watchListeners); d.reportAt = received;
+        d.watchListeners = Boolean(message.watchListeners); d.reportAt = received;
         if (message.version !== undefined && message.version !== room.timeline.version) return;
         d.driftMs = typeof message.driftMs === 'number' && Number.isFinite(message.driftMs) ? Math.min(60_000, Math.max(-60_000, message.driftMs)) : null;
         d.syncState = typeof message.state === 'string' ? message.state.slice(0, 40) : 'waiting';
@@ -389,7 +412,7 @@ wss.on('connection', (ws, req) => {
     if ((room && expiresAt <= Date.now()) || !alive) { ws.terminate(); return; }
     alive = false; try { ws.ping(); } catch { ws.terminate(); }
   }, 20_000);
-  ws.on('close', () => { clearTimeout(joinDeadline); clearInterval(heartbeat); try { room?.detach(id, ws); } catch { checkpointFailed(); } const count = (connectionsByIP.get(ip) || 1) - 1; if (count) connectionsByIP.set(ip, count); else connectionsByIP.delete(ip); });
+  ws.on('close', () => { clearTimeout(joinDeadline); clearInterval(heartbeat); if (timing) clearInterval(timing); probes.clear(); try { room?.detach(id, ws); } catch { checkpointFailed(); } const count = (connectionsByIP.get(ip) || 1) - 1; if (count) connectionsByIP.set(ip, count); else connectionsByIP.delete(ip); });
 });
 
 if (dev) {

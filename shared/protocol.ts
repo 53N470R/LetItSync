@@ -27,6 +27,7 @@ export type ClientMessage =
   | { type: 'device'; active: boolean; latencyMs: number }
   | { type: 'report'; driftMs: number | null; state: string; ready: boolean; pingMs?: number | null; watchListeners?: boolean; version?: number };
 export type ServerMessage =
+  | { type: 'sync-tick' }
   | { type: 'joined'; listenerId: string; room: RoomSnapshot }
   | { type: 'state'; room: RoomSnapshot }
   | { type: 'listeners'; version: number; listeners: ListenerDiagnostics[] }

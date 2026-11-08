@@ -19,8 +19,8 @@ test('live listener updates contain fresh peer ping and drift without broadcasti
   });
   const a = room.devices.get(sessions[0].listenerId) as any;
   const b = room.devices.get(sessions[1].listenerId) as any;
-  Object.assign(a, { watchListeners: true, pingMs: 42, reportAt: at, driftMs: 2, syncState: 'synced' });
-  Object.assign(b, { watchListeners: false, pingMs: 125, reportAt: at, driftMs: -7, syncState: 'minor correction' });
+  Object.assign(a, { watchListeners: true, pingMs: 42, pingAt: at, reportAt: at, driftMs: 2, syncState: 'synced' });
+  Object.assign(b, { watchListeners: false, pingMs: 125, pingAt: at, reportAt: at, driftMs: -7, syncState: 'minor correction' });
   messages.forEach(out => out.splice(0));
   const timeline = structuredClone(room.timeline);
   (room as any).broadcastDiagnostics();
@@ -35,6 +35,9 @@ test('live listener updates contain fresh peer ping and drift without broadcasti
   at += 2100; (room as any).broadcastDiagnostics();
   assert.equal(messages[0].at(-1).listeners[1].pingMs, null, 'stale reports must not show a live ping');
   assert.equal(messages[0].at(-1).listeners[1].driftMs, null);
+  b.pingAt = at; b.pingMs = 135; room.broadcastDiagnostics();
+  assert.equal(messages[0].at(-1).listeners[1].pingMs, 135, 'transport timing stays live when page reports stop');
+  assert.equal(messages[0].at(-1).listeners[1].driftMs, null, 'fresh ping must not disguise stale audio telemetry');
   a.watchListeners = false; const count = messages[0].length;
   (room as any).broadcastDiagnostics(); assert.equal(messages[0].length, count);
   assert.equal('watchListeners' in room.snapshot().listeners[0], false);
