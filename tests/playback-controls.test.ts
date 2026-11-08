@@ -106,37 +106,40 @@ test('one ready listener starts without the fixed three-second delay', t => {
   assert.equal(room.timeline.anchorTime - at, 100);
 });
 
-test('all active devices must be ready, with no timeout that starts without them', t => {
+test('first ready listener starts without waiting for slow listeners or their output delay', t => {
   let at = 5000; t.mock.method(performance, 'now', () => at);
   const { room, sessions, action } = fixture();
   action('pause'); action('play');
   room.ready(sessions[0].listenerId, room.timeline.version, 'a', 20);
+  assert.equal(room.timeline.status, 'playing');
+  assert.equal(room.timeline.anchorTime - at, 100, 'unready Bluetooth listeners must not add start delay');
+  const anchor = room.timeline.anchorTime;
   at += 13_000; room.tick();
-  assert.equal(room.timeline.status, 'preparing', 'a slow device must not be bypassed after 12 seconds');
+  assert.equal(room.timeline.status, 'playing');
   room.ready(sessions[1].listenerId, room.timeline.version, 'a', 180);
   assert.equal(room.timeline.status, 'playing');
-  assert.equal(room.timeline.anchorTime - at, 1200 + 360, 'start covers output delay plus measured network allowance');
+  assert.equal(room.timeline.anchorTime, anchor, 'late readiness must not restart existing listeners');
 });
 
-test('an active listener joining during preparation joins the readiness check', t => {
+test('new listeners do not block an already ready listener', t => {
   t.mock.method(performance, 'now', () => 5000);
   const { room, sessions, action } = fixture();
   action('pause'); action('play');
   const joined = room.member('C');
   room.attach({ readyState: 1, bufferedAmount: 0, send() {}, close() {} } as any, joined.token, 0, true);
   sessions.forEach(s => room.ready(s.listenerId, room.timeline.version, 'a', 1));
-  assert.equal(room.timeline.status, 'preparing');
+  assert.equal(room.timeline.status, 'playing');
   room.ready(joined.listenerId, room.timeline.version, 'a', 1);
   assert.equal(room.timeline.status, 'playing');
 });
 
-test('a listener enabling audio during preparation must also become ready', () => {
+test('enabling audio on another device does not block the first ready listener', () => {
   const { room, sessions, action } = fixture();
   room.updateDevice(sessions[1].listenerId, false, 1200);
   action('pause'); action('play');
   room.updateDevice(sessions[1].listenerId, true, 1200);
   room.ready(sessions[0].listenerId, room.timeline.version, 'a', 1);
-  assert.equal(room.timeline.status, 'preparing');
+  assert.equal(room.timeline.status, 'playing');
   room.ready(sessions[1].listenerId, room.timeline.version, 'a', 1);
   assert.equal(room.timeline.status, 'playing');
 });

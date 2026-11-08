@@ -161,9 +161,6 @@ export class Room {
       for (const [device, ready] of readiness) device.ready = ready;
     };
   }
-  private maxDelay(): number {
-    return Math.max(0, ...[...this.devices.values()].filter(d => d.connected && d.active).map(d => d.latencyMs));
-  }
   prepare(trackId: string, position: number): void {
     const track = this.tracks.find(t => t.id === trackId);
     if (!track) throw new Error('Choose a song from the library first.');
@@ -178,10 +175,13 @@ export class Room {
   private commitIfReady(): void {
     const barrier = this.barrier;
     if (!barrier || barrier.version !== this.timeline.version) return;
-    if (!barrier.participants.size || [...barrier.participants].some(id => !barrier.ready.has(id))) return;
-    // Start as soon as readiness permits, allowing delivery time and output compensation.
-    const rtt = Math.max(0, ...[...barrier.participants].map(id => this.devices.get(id)?.rttMs ?? 200));
-    this.stored.timeline = { ...this.timeline, status: 'playing', anchorTime: now() + this.maxDelay() + Math.max(100, Math.ceil(rtt * 2)), pauseAt: null };
+    const ready = [...barrier.participants].filter(id => barrier.ready.has(id)).map(id => this.devices.get(id)!)
+      .filter(device => device?.connected && device.active);
+    if (!ready.length) return;
+    // One ready listener can start. Late devices catch up without rescheduling the room.
+    const rtt = Math.max(...ready.map(device => device.rttMs));
+    const outputDelay = Math.max(...ready.map(device => device.latencyMs));
+    this.stored.timeline = { ...this.timeline, status: 'playing', anchorTime: now() + outputDelay + Math.max(100, Math.ceil(rtt * 2)), pauseAt: null };
     this.barrier = null; this.persist(); this.broadcast();
   }
   ready(id: string, version: number, trackId: string, rttMs = 200): void {

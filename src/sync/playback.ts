@@ -5,16 +5,22 @@ import { TrackLoader } from './loader.js';
 import { RoomConnection } from './network.js';
 import { acquireArtwork } from '../private-artwork.js';
 import { readPreference, writePreference } from '../preferences.js';
+import { browserOutputLatency, OutputLatencyEstimator } from './output-latency.js';
 
 export interface Diagnostics {
   state: SyncState; driftMs: number | null; rate: number; ready: boolean;
   position: number; rtt: number; offset: number; latencyMs: number; version: number;
+  latencySource: 'automatic' | 'manual' | 'unavailable';
 }
 export class PlaybackEngine {
   readonly audio = new Audio();
   readonly loader: TrackLoader;
   private controller = new DriftController();
   private context: AudioContext | null = null;
+  private latencyProbe: AudioContext | null = null;
+  private autoLatency = true;
+  private latencyEstimator = new OutputLatencyEstimator();
+  private lastLatencySample = -Infinity;
   private gain: GainNode | null = null;
   private room: RoomSnapshot | null = null;
   private signature = '';
@@ -30,12 +36,13 @@ export class PlaybackEngine {
   private lastReport = 0;
   private volume = readPreference('letitsync-volume', .8);
   private fadeLevel = 1;
+  private fadeTarget = 1;
   private disposed = false;
   private artworkRelease: (() => void) | null = null;
   private waitingForClock = false;
   enabled = false;
   latencyMs = 0;
-  metrics: Diagnostics = { state: 'waiting', driftMs: null, rate: 1, ready: false, position: 0, rtt: 0, offset: 0, latencyMs: 0, version: 0 };
+  metrics: Diagnostics = { state: 'waiting', driftMs: null, rate: 1, ready: false, position: 0, rtt: 0, offset: 0, latencyMs: 0, version: 0, latencySource: 'unavailable' };
   onChange: (metrics: Diagnostics) => void = () => {};
   onError: (message: string) => void = () => {};
   constructor(readonly connection: RoomConnection) {
@@ -50,6 +57,7 @@ export class PlaybackEngine {
     document.addEventListener('visibilitychange', this.visibility);
     window.addEventListener('pageshow', this.pageShow);
     window.addEventListener('online', this.pageShow);
+    navigator.mediaDevices?.addEventListener('devicechange', this.outputChanged);
     connection.onClock = () => {
       if (connection.clock.ready && this.waitingForClock && this.room) {
         this.waitingForClock = false; void this.apply(this.room, true);
@@ -63,10 +71,24 @@ export class PlaybackEngine {
   private buffering = () => { if (this.enabled) this.setState('loading'); };
   private playing = () => { this.metrics.ready = true; };
   private visibility = () => {
-    if (document.hidden) { this.audio.playbackRate = 1; this.controller.reset(); }
+    if (document.hidden) {
+      this.audio.playbackRate = 1; this.controller.reset();
+      // Finish an in-flight fade before Chrome can suspend its chained timers.
+      if (this.finishFade) {
+        if (this.fadeTimer) clearTimeout(this.fadeTimer); this.fadeTimer = null;
+        this.fadeLevel = this.fadeTarget;
+        if (this.gain && this.context) this.gain.gain.cancelScheduledValues(this.context.currentTime);
+        this.updateVolume(); this.finishFade(); this.finishFade = null;
+      }
+    }
     else { this.lastControl = performance.now(); this.recover(); }
   };
   private pageShow = () => { this.recover(); };
+  private outputChanged = () => {
+    if (!this.autoLatency || this.disposed) return;
+    this.latencyEstimator.reset(); this.metrics.latencySource = 'unavailable';
+    this.ensureLatencyProbe(); this.sampleOutputLatency();
+  };
   private recover(): void {
     if (this.audio.paused && this.room?.timeline.status === 'playing') this.signature = '';
     if (this.context?.state === 'suspended') void this.context.resume().catch(() => {});
@@ -101,9 +123,36 @@ export class PlaybackEngine {
     this.volume = clamp(volume, 0, 1); this.updateVolume(); writePreference('letitsync-volume', String(this.volume));
   }
   setLatency(latencyMs: number): void {
+    this.autoLatency = false; this.metrics.latencySource = 'manual';
+    this.applyLatency(latencyMs);
+  }
+  setAutomaticLatency(fallbackMs = 0): void {
+    this.autoLatency = true; this.latencyEstimator.reset(); this.metrics.latencySource = 'unavailable';
+    this.applyLatency(fallbackMs);
+    if (this.enabled) { this.ensureLatencyProbe(); this.sampleOutputLatency(); }
+  }
+  private applyLatency(latencyMs: number): void {
+    latencyMs = Number.isFinite(latencyMs) ? clamp(latencyMs, 0, 2000) : 0;
+    if (latencyMs === this.latencyMs) return;
     this.latencyMs = clamp(latencyMs, 0, 2000); this.metrics.latencyMs = this.latencyMs;
     this.controller.reset(); this.audio.playbackRate = 1;
     this.connection.device(this.enabled, this.latencyMs);
+  }
+  private ensureLatencyProbe(): void {
+    if (!this.autoLatency || this.disposed || typeof AudioContext === 'undefined') return;
+    try {
+      // On phones, inspect the default output without routing native playback through Web Audio.
+      this.latencyProbe ??= this.context ?? new AudioContext({ latencyHint: 'playback' });
+      if (this.latencyProbe.state === 'suspended') void this.latencyProbe.resume().then(() => {
+        if (!this.disposed) this.sampleOutputLatency();
+      }).catch(() => {});
+    } catch { /* Unsupported timing keeps the manual fallback available. */ }
+  }
+  private sampleOutputLatency(): void {
+    if (!this.autoLatency || this.disposed) return;
+    this.lastLatencySample = performance.now();
+    const estimate = this.latencyEstimator.sample(browserOutputLatency(this.latencyProbe, this.latencyProbe === this.context && Boolean(this.gain)));
+    if (estimate !== null) { this.metrics.latencySource = 'automatic'; this.applyLatency(estimate); }
   }
   // Called directly from a tap: keep one native media element for mobile background playback.
   async unlock(): Promise<void> {
@@ -130,9 +179,11 @@ export class PlaybackEngine {
         void this.context.resume().catch(() => {});
       } catch { /* Native audio is still available. */ }
     }
+    this.ensureLatencyProbe();
     try { await play; }
     catch { this.audio.muted = false; this.setState('enable audio'); throw new Error('Tap Enable audio to allow music playback on this device.'); }
     this.audio.pause(); this.audio.muted = false; this.enabled = true; this.updateVolume();
+    this.sampleOutputLatency();
     this.connection.device(true, this.latencyMs);
     if (this.room) await this.apply(this.room, true);
   }
@@ -271,6 +322,14 @@ export class PlaybackEngine {
   private fade(target: number, milliseconds: number): Promise<void> {
     if (this.fadeTimer) clearTimeout(this.fadeTimer);
     this.finishFade?.(); this.finishFade = null;
+    this.fadeTimer = null; this.fadeTarget = target;
+    // A hidden page must not wait for animation callbacks to prepare the next song.
+    if (document.hidden) {
+      this.fadeLevel = target;
+      if (this.gain && this.context) this.gain.gain.cancelScheduledValues(this.context.currentTime);
+      this.updateVolume();
+      return Promise.resolve();
+    }
     const from = this.fadeLevel; const started = performance.now();
     if (this.gain && this.context?.state === 'running') {
       this.gain.gain.cancelScheduledValues(this.context.currentTime);
@@ -291,6 +350,7 @@ export class PlaybackEngine {
   }
   private control(): void {
     const at = performance.now(); const elapsed = (at - this.lastControl) / 1000; this.lastControl = at;
+    if (this.enabled && at - this.lastLatencySample >= 1000) this.sampleOutputLatency();
     const t = this.room?.timeline;
     this.metrics.rtt = this.connection.clock.rtt; this.metrics.offset = this.connection.clock.offset;
     this.metrics.rate = this.audio.playbackRate;
@@ -328,12 +388,15 @@ export class PlaybackEngine {
     for (const [action, handler] of Object.entries(handlers)) try { navigator.mediaSession.setActionHandler(action as MediaSessionAction, handler!); } catch { /* Feature detected per action. */ }
   }
   dispose(): void {
+    if (this.disposed) return;
     this.artworkRelease?.(); this.artworkRelease = null;
     this.disposed = true; this.operation++; this.abort?.abort(); this.cancelSchedule();
     if (this.fadeTimer) clearTimeout(this.fadeTimer); this.finishFade?.(); clearInterval(this.controlTimer);
     document.removeEventListener('visibilitychange', this.visibility); window.removeEventListener('pageshow', this.pageShow); window.removeEventListener('online', this.pageShow);
+    navigator.mediaDevices?.removeEventListener('devicechange', this.outputChanged);
     this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load();
     this.audio.removeEventListener('error', this.audioError); this.loader.dispose(); void this.context?.close();
+    if (this.latencyProbe !== this.context) void this.latencyProbe?.close();
     if (this.silentUrl) URL.revokeObjectURL(this.silentUrl);
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none';

@@ -27,9 +27,9 @@ for (const delay of delays) test(`speaker and ${delay}ms output share readiness 
   action('play');
   const version = room.timeline.version;
   room.ready(speaker.listenerId, version, 'a');
-  assert.equal(room.timeline.status, 'preparing', 'must wait for delayed output');
+  assert.equal(room.timeline.status, 'playing', 'first ready output starts the room');
   room.ready(delayed.listenerId, version - 1, 'a');
-  assert.equal(room.timeline.status, 'preparing', 'stale readiness must not start playback');
+  assert.equal(room.timeline.status, 'playing', 'stale readiness must not change playback');
   room.ready(delayed.listenerId, version, 'a');
   assert.equal(room.timeline.status, 'playing');
   const anchor = room.timeline.anchorTime;
@@ -213,8 +213,8 @@ for (const offsets of [[100, 100, 280], [100, 700, 1200]]) test(`controls, late 
   sessions.forEach((session, i) => room.attach(sockets[i] as any, session.token, offsets[i], true));
   const action = (kind: any, extra = {}) => room.action(kind, { type: 'action', action: kind, version: room.timeline.version, ...extra });
   const ready = (i: number) => room.ready(sessions[i].listenerId, room.timeline.version, room.timeline.trackId!);
-  action('play'); ready(1); ready(0); assert.equal(room.timeline.status, 'preparing'); ready(2); assert.equal(room.timeline.status, 'playing');
-  for (const position of [60, 5]) { action('seek', { position }); ready(2); assert.equal(room.timeline.status, 'preparing'); ready(0); ready(1); assert.equal(room.timeline.position, position); assert.equal(room.timeline.status, 'playing'); }
+  action('play'); ready(1); ready(0); assert.equal(room.timeline.status, 'playing'); ready(2); assert.equal(room.timeline.status, 'playing');
+  for (const position of [60, 5]) { action('seek', { position }); ready(2); assert.equal(room.timeline.status, 'playing'); ready(0); ready(1); assert.equal(room.timeline.position, position); assert.equal(room.timeline.status, 'playing'); }
   room.timeline.anchorTime = performance.now() - 1000; action('pause');
   assert.equal(room.timeline.pauseAt, null); assert.equal(room.timeline.status, 'paused');
   action('play'); ready(0); ready(1); room.detach(sessions[2].listenerId, sockets[2] as any); assert.equal(room.timeline.status, 'playing');

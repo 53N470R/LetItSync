@@ -4,6 +4,7 @@ export class RoomConnection {
   clock = new ServerClock();
   room: RoomSnapshot | null = null;
   connected = false;
+  pingMs: number | null = null;
   onRoom: (room: RoomSnapshot) => void = () => {};
   onConnection: (connected: boolean) => void = () => {};
   onClock: () => void = () => {};
@@ -23,6 +24,7 @@ export class RoomConnection {
   connect(): void {
     if (this.disposed) return;
     this.clock.reset(); this.pendingPings.clear();
+    this.pingMs = null;
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
     this.ws = ws;
     ws.onopen = () => {
@@ -37,7 +39,10 @@ export class RoomConnection {
         const sent = this.pendingPings.get(message.id);
         if (sent === undefined) return;
         this.pendingPings.delete(message.id);
-        this.clock.record(sent, performance.now(), message.received, message.serverTime); this.onClock(); return;
+        const received = performance.now();
+        const rtt = received - sent - Math.max(0, message.serverTime - message.received);
+        if (Number.isFinite(rtt) && rtt >= 0) this.pingMs = rtt;
+        this.clock.record(sent, received, message.received, message.serverTime); this.onClock(); return;
       }
       if (message.type === 'error') {
         this.onError(message.message);
@@ -62,6 +67,7 @@ export class RoomConnection {
     ws.onclose = event => {
       if (this.ws !== ws) return;
       this.connected = false; this.onConnection(false);
+      this.pingMs = null;
       if (this.pinger) clearInterval(this.pinger);
       if (this.burst) clearInterval(this.burst);
       if (event.code === 4001) { this.disposed = true; this.onError('This session is now playing in another tab.'); this.onExpired(); }
