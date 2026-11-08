@@ -31,12 +31,16 @@ for (const hidden of [true, false]) test(`next track becomes ready with suspende
   let preparing: Promise<void> | undefined;
   try {
     engine.enabled = true; engine.loader.currentId = 'a';
-    engine.loader.load = async () => 'blob:b';
+    let finishDownload!: (url: string) => void;
+    const download = new Promise<string>(resolve => { finishDownload = resolve; });
+    engine.loader.load = () => download;
     const room: RoomSnapshot = { code: 'TEST', title: 'Background', tracks: [{ id: 'b', title: 'B', artist: '', album: '',
       duration: 120, bytes: 1, mime: 'audio/wav', artwork: null, uploadedBy: '' }],
       listeners: [], queue: [], nextTrackId: null, shuffle: false, history: ['a', 'b'], historyIndex: 1, playedIds: ['a', 'b'],
       serverTime: at, timeline: { version: 2, status: 'preparing', trackId: 'b', position: 0, anchorTime: at, pauseAt: null } };
     preparing = engine.apply(room); await flush();
+    assert.equal(engine.audio.paused, false, 'keep the current media session playing while the next track downloads');
+    finishDownload('blob:b'); await flush();
     if (!hidden) { document.hidden = true; document.dispatchEvent(new Event('visibilitychange')); await flush(); }
     assert.equal(sent.filter(message => message.type === 'ready').length, 1, 'background readiness must not depend on fade timer callbacks');
     await preparing;
@@ -46,7 +50,7 @@ for (const hidden of [true, false]) test(`next track becomes ready with suspende
     assert.equal(engine.audio.paused, false); assert.ok(engine.audio.volume > 0);
     assert.equal(document.hidden, true, 'no unlock or foreground event was needed');
   } finally {
-    engine.dispose(); await preparing;
+    engine.dispose(); void preparing?.catch(() => {});
     for (const [key, original] of originals) {
       if (original) Object.defineProperty(globalThis, key, original); else Reflect.deleteProperty(globalThis, key);
     }

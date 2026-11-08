@@ -19,7 +19,7 @@ export class DriftController {
     if (magnitude > .003) this.correcting = true;
     else if (magnitude < .0015) this.correcting = false;
     // Positive drift means audible audio is ahead: slow down. Negative: speed up.
-    const target = this.correcting ? 1 + clamp(-this.filteredDrift * .12, -.005, .005) : 1;
+    const target = this.correcting ? 1 + clamp(-this.filteredDrift * .3, -.005, .005) : 1;
     this.rate += clamp(target - this.rate, -.002 * dt, .002 * dt);
     if (Math.abs(this.rate - 1) < .00005 && !this.correcting) this.rate = 1;
     const withinTarget = Math.abs(driftSeconds) <= SYNC_TARGET_MS / 1000 && magnitude <= SYNC_TARGET_MS / 1000;

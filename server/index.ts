@@ -377,6 +377,8 @@ wss.on('connection', (ws, req) => {
       } else if (message.type === 'device') {
         room.updateDevice(id, Boolean(message.active), message.latencyMs);
       } else if (message.type === 'report') {
+        d.pingMs = message.pingMs ?? null; d.watchListeners = Boolean(message.watchListeners); d.reportAt = received;
+        if (message.version !== undefined && message.version !== room.timeline.version) return;
         d.driftMs = typeof message.driftMs === 'number' && Number.isFinite(message.driftMs) ? Math.min(60_000, Math.max(-60_000, message.driftMs)) : null;
         d.syncState = typeof message.state === 'string' ? message.state.slice(0, 40) : 'waiting';
         d.ready = Boolean(message.ready);
@@ -421,6 +423,7 @@ app.use((err: Error & { status?: number }, _req: Request, res: Response, _next: 
 let checkpointWarning = false;
 function checkpointFailed(): void { if (!checkpointWarning) { checkpointWarning = true; console.error('Room checkpoint failed; storage needs attention.'); } }
 const tick = setInterval(() => { for (const room of rooms.all.values()) { try { room.tick(); } catch { checkpointFailed(); } } }, 200);
+const diagnostics = setInterval(() => { for (const room of rooms.all.values()) room.broadcastDiagnostics(); }, 100);
 let lastCheckpoint = Date.now();
 const maintenance = setInterval(() => {
   const checkpoint = Date.now() - lastCheckpoint >= (storage.cloud ? 30_000 : 5000);
@@ -439,7 +442,7 @@ server.listen(port, '0.0.0.0', () => console.log(`LetItSync listening on 0.0.0.0
 function shutdown(): void {
   if (shuttingDown) return;
   shuttingDown = true;
-  clearInterval(tick); clearInterval(maintenance);
+  clearInterval(tick); clearInterval(maintenance); clearInterval(diagnostics);
   const uploadsDone = Promise.all([...uploadJobs].map(job => { job.abort.abort(); job.request.destroy(); return job.done; }));
   for (const ws of wss.clients) ws.close(1001, 'Server restarting');
   server.close(() => { void uploadsDone.then(async () => {

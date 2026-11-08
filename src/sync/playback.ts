@@ -33,7 +33,7 @@ export class PlaybackEngine {
   private silentUrl: string | null = null;
   private controlTimer: ReturnType<typeof setInterval>;
   private lastControl = performance.now();
-  private lastReport = 0;
+  private lastMediaUpdate = 0;
   private volume = readPreference('letitsync-volume', .8);
   private fadeLevel = 1;
   private fadeTarget = 1;
@@ -48,7 +48,10 @@ export class PlaybackEngine {
   constructor(readonly connection: RoomConnection) {
     this.loader = new TrackLoader(connection.session);
     this.volume = Number.isFinite(this.volume) ? clamp(this.volume, 0, 1) : .8;
-    this.audio.preload = 'auto'; this.audio.preservesPitch = true;
+    this.audio.preload = 'auto';
+    // Pitch-preserving stretchers can bypass tiny rate changes, leaving drift stuck.
+    // Continuous resampling applies the bounded correction without switching stretch modes.
+    this.audio.preservesPitch = false;
     this.audio.setAttribute('playsinline', ''); this.updateVolume();
     this.audio.addEventListener('error', this.audioError);
     this.audio.addEventListener('waiting', this.buffering);
@@ -263,11 +266,12 @@ export class PlaybackEngine {
     try {
       if (this.loader.currentId !== track.id || this.audio.readyState < 3) {
         this.setState('loading'); this.metrics.ready = false;
+        // Retain native playback/notification ownership while downloading the next track.
+        const url = await this.loader.load(track);
+        if (operation !== this.operation || this.disposed) return;
         await this.fade(0, 35);
         if (operation !== this.operation || this.disposed) return;
         this.audio.pause();
-        const url = await this.loader.load(track);
-        if (operation !== this.operation || this.disposed) return;
         this.loader.currentId = track.id; this.audio.src = url; this.audio.load();
         await this.waitPlayable(this.abort.signal);
         if (operation !== this.operation || this.disposed) return;
@@ -365,13 +369,12 @@ export class PlaybackEngine {
         this.audio.playbackRate = result.rate; this.setState(result.state);
         this.metrics.rate = result.rate;
       }
-      if ('mediaSession' in navigator && duration && Number.isFinite(duration) && at - this.lastReport > 2000) {
+      if ('mediaSession' in navigator && duration && Number.isFinite(duration) && at - this.lastMediaUpdate > 2000) {
+        this.lastMediaUpdate = at;
         try { navigator.mediaSession.setPositionState({ duration, playbackRate: this.audio.playbackRate, position: clamp(expected, 0, duration) }); } catch { /* Unsupported on some mobile browsers. */ }
       }
     }
-    if (at - this.lastReport > 2000) {
-      this.lastReport = at; this.connection.send({ type: 'report', driftMs: this.metrics.driftMs, state: this.metrics.state, ready: this.metrics.ready });
-    }
+    this.connection.send({ type: 'report', driftMs: this.metrics.driftMs, state: this.metrics.state, ready: this.metrics.ready });
     this.onChange({ ...this.metrics });
   }
   private installMediaSession(): void {

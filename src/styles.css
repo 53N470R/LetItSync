@@ -427,6 +427,7 @@ input.vol-range:disabled,input.seek-range:disabled { opacity:.5; cursor:default;
 .people .who { flex:1; min-width:0; }
 .people .who b { display:block; font-size:13px; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .people .who span { font-size:11px; }
+.people .who .listener-telemetry { display:block; font-variant-numeric:tabular-nums; }
 .good-t { color:var(--play); } .ok-t { color:var(--warn); } .bad-t { color:var(--error); } .dim-t { color:var(--text-3); }
 .badge { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:10px; font-weight:500; white-space:nowrap; color:var(--text-3); border:1px solid var(--line); }
 .badge.on { color:#6ee7b7; border-color:color-mix(in srgb,#10b981 25%,transparent); background:color-mix(in srgb,#10b981 12%,transparent); box-shadow:0 0 14px -6px color-mix(in srgb,var(--play) 70%,transparent); }

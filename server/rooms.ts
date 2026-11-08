@@ -19,7 +19,7 @@ export function send(ws: WebSocket, data: ServerMessage | string): void {
     catch { ws.terminate(); }
   }
 }
-interface Device extends Listener { socket: WebSocket | null; lastSeen: number; readyVersion: number; rttMs: number }
+interface Device extends Listener { socket: WebSocket | null; lastSeen: number; readyVersion: number; rttMs: number; watchListeners: boolean; reportAt: number | null }
 interface Barrier { version: number; participants: Set<string>; ready: Set<string> }
 export class Room {
   devices = new Map<string, Device>();
@@ -68,8 +68,23 @@ export class Room {
       history: [...this.shuffle.data.history], historyIndex: this.shuffle.data.cursor,
       playedIds: [...this.shuffle.data.played],
       queue: this.shuffle.upcoming(this.ids), nextTrackId: this.shuffle.peek(this.ids), serverTime: now(),
-      listeners: [...this.devices.values()].filter(d => d.connected).map(({ socket: _s, lastSeen: _l, readyVersion: _r, rttMs: _rtt, ...d }) => d)
+      listeners: this.listeners()
     };
+  }
+  private listeners(): Listener[] {
+    const at = now();
+    return [...this.devices.values()].filter(d => d.connected).map(d => ({
+      id: d.id, name: d.name, connected: d.connected, active: d.active, ready: d.ready, latencyMs: d.latencyMs,
+      driftMs: d.reportAt !== null && at - d.reportAt <= 2000 ? d.driftMs : null,
+      pingMs: d.reportAt !== null && at - d.reportAt <= 2000 ? d.pingMs : null, syncState: d.syncState
+    }));
+  }
+  broadcastDiagnostics(): void {
+    const watchers = [...this.devices.values()].filter(d => d.connected && d.watchListeners && d.socket);
+    if (!watchers.length) return;
+    const message = JSON.stringify({ type: 'listeners', version: this.timeline.version,
+      listeners: this.listeners().map(({ id, pingMs, driftMs, ready, syncState }) => ({ id, pingMs, driftMs, ready, syncState })) } satisfies ServerMessage);
+    for (const d of watchers) send(d.socket!, message);
   }
   broadcast(): void {
     const message = JSON.stringify({ type: 'state', room: this.snapshot() } satisfies ServerMessage);
@@ -84,7 +99,8 @@ export class Room {
     this.emptySince = null;
     old?.socket?.close(4001, 'Connected in another tab');
     const d: Device = { id: member.id, name: member.name, socket: ws, connected: true, active,
-      latencyMs: clamp(Number(latencyMs) || 0, 0, MAX_LATENCY_MS), ready: false, readyVersion: -1, rttMs: 200, driftMs: null, syncState: 'waiting', lastSeen: now() };
+      latencyMs: clamp(Number(latencyMs) || 0, 0, MAX_LATENCY_MS), ready: false, readyVersion: -1, rttMs: 200, driftMs: null, syncState: 'waiting', lastSeen: now(),
+      pingMs: null, watchListeners: false, reportAt: null };
     this.devices.set(d.id, d);
     this.barrier?.participants.delete(d.id); this.barrier?.ready.delete(d.id);
     if (active) this.barrier?.participants.add(d.id);
@@ -168,7 +184,7 @@ export class Room {
     this.stored.timeline = { trackId, position: clamp(position, 0, Math.max(0, track.duration - .05)), status: 'preparing', anchorTime: now(), version, pauseAt: null };
     if (![...this.devices.values()].some(d => d.connected)) this.emptySince ??= now();
     const listeners = [...this.devices.values()].filter(d => d.connected && d.active);
-    for (const d of this.devices.values()) d.ready = false;
+    for (const d of this.devices.values()) { d.ready = false; d.driftMs = null; d.syncState = 'waiting'; }
     this.barrier = { version, participants: new Set(listeners.map(d => d.id)), ready: new Set() };
     this.persist(); this.broadcast(); this.commitIfReady();
   }

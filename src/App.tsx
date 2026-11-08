@@ -84,6 +84,7 @@ export function App() {
     if (output?.preset === 'auto') player.setAutomaticLatency(output.latencyMs);
     else if (output) player.setLatency(output.latencyMs);
     conn.onRoom = next => { setRoom(next); void player.apply(next); };
+    conn.onListeners = listeners => setRoom(previous => previous ? { ...previous, listeners } : previous);
     conn.onConnection = value => { setConnected(value); player.setConnected(value); };
     conn.onError = setToast; player.onError = setToast; player.onChange = setMetrics;
     conn.onExpired = () => { clearArtwork(); write('letitsync-session', null); setSession(null); setRoom(null); };
@@ -102,7 +103,12 @@ export function App() {
       setConnected(false); setMetrics(null); setRoom(null); setUploadProgress(null);
     };
   }, [session]);
-  useEffect(() => { if (panel === 'people') connection.current?.refreshClock(); }, [panel]);
+  useEffect(() => {
+    const conn = connection.current;
+    conn?.setListenerUpdates(panel === 'people');
+    if (panel === 'people') conn?.refreshClock();
+    return () => conn?.setListenerUpdates(false);
+  }, [panel, session]);
   const leave = () => {
     clearArtwork(); setSession(null); setPanel(null); setView('queue'); setNpOpen(false); write('letitsync-session', null); setRoom(null);
   };
@@ -351,7 +357,7 @@ export function App() {
       {panel === 'people' && <><div className="sheet-backdrop" onClick={() => setPanel(null)}/><div className="sheet" role="dialog" aria-label="In this room">
         <div className="sheet-grip" onClick={() => setPanel(null)}/>
         <div className="sheet-head"><h3>In this room</h3><span className="small">{listening} of {listeners.length} listening</span></div>
-        <ul className="people">{listeners.map(listener => { const state = listenerState(listener); return <li key={listener.id}><div className="avatar" style={{ '--h': hueOf(listener.name) } as React.CSSProperties}>{listener.name.slice(0, 1).toUpperCase()}</div><div className="who"><b>{listener.name}{listener.id === session.listenerId ? ' (you)' : ''}</b><span className={state.tone}>{state.text}{listener.latencyMs ? ` · Output delay ${listener.latencyMs} ms` : ''}</span>{listener.id === session.listenerId && <span className="dim-t">Ping: {!connected ? 'Reconnecting' : connection.current?.pingMs == null ? 'Measuring…' : `${Math.round(connection.current.pingMs)} ms`}</span>}</div><span className={`badge ${listener.active ? 'on' : ''}`}>{listener.active ? <><Headphones size={12}/> Listening</> : 'Sound off'}</span></li>; })}</ul>
+        <ul className="people">{listeners.map(listener => { const state = listenerState(listener); return <li key={listener.id}><div className="avatar" style={{ '--h': hueOf(listener.name) } as React.CSSProperties}>{listener.name.slice(0, 1).toUpperCase()}</div><div className="who"><b>{listener.name}{listener.id === session.listenerId ? ' (you)' : ''}</b><span className={state.tone}>{state.text}{listener.latencyMs ? ` · Output delay ${listener.latencyMs} ms` : ''}</span><span className="listener-telemetry dim-t">Ping: {!connected ? 'Reconnecting' : listener.pingMs == null ? 'Waiting…' : `${Math.round(listener.pingMs)} ms`} · Sync (est.): {listener.driftMs == null ? 'Waiting…' : `${listener.driftMs >= 0 ? '+' : ''}${listener.driftMs.toFixed(1)} ms`}</span></div><span className={`badge ${listener.active ? 'on' : ''}`}>{listener.active ? <><Headphones size={12}/> Listening</> : 'Sound off'}</span></li>; })}</ul>
         <button className="secondary-button full-width" onClick={() => void share()}><Users size={18}/> Invite your people</button>
       </div></>}
     </>}

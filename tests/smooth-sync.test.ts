@@ -40,6 +40,20 @@ test('opposing device clocks remain within 10ms in a ten-minute timing simulatio
   assert.ok(largestSpread <= .010, `pairwise drift was ${largestSpread * 1000}ms`);
 });
 
+test('a 40ms start error converges below 5ms within twelve seconds without jumps', () => {
+  for (const initial of [-.04, .04]) {
+    const controller = new DriftController(); let drift = initial; let previous = 1;
+    for (let tick = 1; tick <= 120; tick++) {
+      const result = controller.step(drift, .1, tick * 100);
+      assert.equal(result.hard, false);
+      assert.ok(Math.abs(result.rate - previous) <= .000201, 'retain the gentle speed ramp');
+      drift += (result.rate - 1) * .1;
+      previous = result.rate;
+    }
+    assert.ok(Math.abs(drift) < .005, `remaining drift: ${(drift * 1000).toFixed(2)}ms`);
+  }
+});
+
 test('changing output delay, recovering and correcting drift never interrupt an already playing track', async t => {
   class AudioOutput extends EventTarget {
     paused = true; readyState = 4; seeking = false; muted = false; volume = .8; src = '';
@@ -59,12 +73,14 @@ test('changing output delay, recovering and correcting drift never interrupt an 
     originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
     Object.defineProperty(globalThis, key, { configurable: true, value });
   }
+  const reports: any[] = [];
   const connection = { session: { code: 'TEST', token: 'test' }, connected: true,
     clock: { ready: true, rtt: 1, offset: 0, now: () => performance.now(), localTime: (at: number) => at },
-    send() {}, device() {}, recover() {}, action() {}, onClock() {} };
+    send(message: any) { if (message.type === 'report') reports.push(message); }, device() {}, recover() {}, action() {}, onClock() {} };
   const { PlaybackEngine } = await import('../src/sync/playback.js');
   const engine = new PlaybackEngine(connection as any);
   try {
+    assert.equal(engine.audio.preservesPitch, false, 'small rate corrections must reach the resampler instead of the pitch-preserving dead zone');
     engine.enabled = true; engine.loader.currentId = 'a';
     const room: RoomSnapshot = { code: 'TEST', title: 'Smooth', tracks: [{ id: 'a', title: 'A', artist: '', album: '',
       bytes: 1, duration: 600, mime: 'audio/wav', artwork: null, uploadedBy: '' }],
@@ -91,7 +107,9 @@ test('changing output delay, recovering and correcting drift never interrupt an 
     let at = performance.now(); t.mock.method(performance, 'now', () => at);
     // Simulate a large timing error without touching the audio stream.
     room.timeline.anchorTime -= 2500;
+    const beforeReports = reports.length;
     for (let i = 0; i < 100; i++) { at += 100; (engine as any).control(); }
+    assert.equal(reports.length - beforeReports, 100, 'publish updated sync diagnostics on every 100ms control tick');
     const correctingRate = audio.playbackRate;
     assert.notEqual(correctingRate, 1);
     engine.setLatency(650);

@@ -88,7 +88,7 @@ const integer = (value: unknown) => finite(value) && Number.isSafeInteger(value)
 const actions = new Set(['play', 'pause', 'seek', 'next', 'previous', 'shuffle', 'select', 'remove-queue', 'reset-queue', 'enqueue', 'enqueue-all', 'enqueue-played', 'mark-played', 'mark-all-played', 'mark-queue-played']);
 const messageFields = new Map(Object.entries({
   join: ['type', 'code', 'token', 'latencyMs', 'active'], ping: ['type', 'id', 'sent'], 'get-state': ['type'],
-  ready: ['type', 'version', 'trackId', 'rttMs'], device: ['type', 'active', 'latencyMs'], report: ['type', 'driftMs', 'state', 'ready']
+  ready: ['type', 'version', 'trackId', 'rttMs'], device: ['type', 'active', 'latencyMs'], report: ['type', 'driftMs', 'state', 'ready', 'pingMs', 'watchListeners', 'version']
 }).map(([type, fields]) => [type, new Set(fields)]));
 const actionFields = new Map([...actions].map(action => [action, new Set(['type', 'action', 'version',
   ...(action === 'seek' ? ['position'] : action === 'shuffle' ? ['enabled'] : ['select', 'enqueue', 'mark-played', 'remove-queue'].includes(action) ? ['trackId'] : [])])]));
@@ -104,7 +104,10 @@ export function validateMessage(value: unknown): ClientMessage {
     case 'get-state': valid = Object.keys(message).length === 1; break;
     case 'ready': valid = integer(message.version) && uuid(message.trackId) && (message.rttMs === undefined || finite(message.rttMs, 0, 2000)); break;
     case 'device': valid = typeof message.active === 'boolean' && finite(message.latencyMs, 0, 2000); break;
-    case 'report': valid = (message.driftMs === null || finite(message.driftMs, -60_000, 60_000)) && typeof message.state === 'string' && message.state.length <= 40 && typeof message.ready === 'boolean'; break;
+    case 'report': valid = (message.driftMs === null || finite(message.driftMs, -60_000, 60_000)) && typeof message.state === 'string' && message.state.length <= 40 && typeof message.ready === 'boolean'
+      && (message.pingMs === undefined || message.pingMs === null || finite(message.pingMs, 0, 60_000))
+      && (message.watchListeners === undefined || typeof message.watchListeners === 'boolean')
+      && (message.version === undefined || integer(message.version)); break;
     case 'action': valid = typeof message.action === 'string' && actions.has(message.action) && integer(message.version)
       && (!['select', 'enqueue', 'mark-played', 'remove-queue'].includes(message.action) || uuid(message.trackId))
       && (message.action !== 'seek' || finite(message.position, 0, 86400))

@@ -1,11 +1,14 @@
-import type { Action, ClientMessage, RoomSnapshot, ServerMessage, Session } from '../../shared/protocol.js';
+import type { Action, ClientMessage, Listener, RoomSnapshot, ServerMessage, Session } from '../../shared/protocol.js';
 import { ServerClock } from './clock.js';
 export class RoomConnection {
   clock = new ServerClock();
   room: RoomSnapshot | null = null;
   connected = false;
   pingMs: number | null = null;
+  private pingAt = -Infinity;
+  private watchListeners = false;
   onRoom: (room: RoomSnapshot) => void = () => {};
+  onListeners: (listeners: Listener[]) => void = () => {};
   onConnection: (connected: boolean) => void = () => {};
   onClock: () => void = () => {};
   onError: (message: string) => void = () => {};
@@ -40,12 +43,20 @@ export class RoomConnection {
         this.pendingPings.delete(message.id);
         const received = performance.now();
         const rtt = received - sent - Math.max(0, message.serverTime - message.received);
-        if (Number.isFinite(rtt) && rtt >= 0) this.pingMs = rtt;
+        if (Number.isFinite(rtt) && rtt >= 0) { this.pingMs = rtt; this.pingAt = received; }
         this.clock.record(sent, received, message.received, message.serverTime); this.onClock(); return;
       }
       if (message.type === 'error') {
         this.onError(message.message);
         if (!message.recoverable) { this.disposed = true; ws.close(); this.onExpired(); }
+        return;
+      }
+      if (message.type === 'listeners') {
+        if (!this.watchListeners || !this.room || message.version !== this.room.timeline.version) return;
+        const updates = new Map(message.listeners.map(listener => [listener.id, listener]));
+        const listeners = this.room.listeners.map(listener => ({ ...listener, ...updates.get(listener.id) }));
+        this.room = { ...this.room, listeners };
+        this.onListeners(listeners);
         return;
       }
       if (message.type === 'joined') {
@@ -83,8 +94,12 @@ export class RoomConnection {
   }
   send(message: ClientMessage): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(JSON.stringify(message)); return true;
+    if (message.type === 'report' && !this.connected) return false;
+    const payload = message.type === 'report' ? { ...message, watchListeners: this.watchListeners,
+      pingMs: performance.now() - this.pingAt <= 2000 ? this.pingMs : null, version: this.room?.timeline.version } : message;
+    this.ws.send(JSON.stringify(payload)); return true;
   }
+  setListenerUpdates(enabled: boolean): void { this.watchListeners = enabled; }
   action(action: Action, extra: { position?: number; trackId?: string; enabled?: boolean } = {}): void {
     if (!this.room || !this.connected) { this.onError('Reconnecting to your room. Try again once connected.'); return; }
     this.send({ type: 'action', action, version: this.room.timeline.version, ...extra });

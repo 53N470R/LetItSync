@@ -31,6 +31,15 @@ test('readiness accepts measured RTT and rejects invalid or unbounded timing rep
   for (const rttMs of [0, 1.5, 2000]) assert.equal(validateMessage({ ...ready, rttMs }).type, 'ready');
   for (const rttMs of [-1, 2001, Infinity, NaN, '20', null]) assert.throws(() => validateMessage({ ...ready, rttMs }));
 });
+
+test('live listener reports validate ping, subscription and timeline version', () => {
+  const report = { type: 'report', driftMs: 2, state: 'synced', ready: true, pingMs: 42.5, watchListeners: true, version: 4 };
+  assert.equal(validateMessage(report).type, 'report');
+  assert.equal(validateMessage({ ...report, pingMs: null, watchListeners: false }).type, 'report');
+  for (const pingMs of [-1, 60_001, Infinity, '42', {}]) assert.throws(() => validateMessage({ ...report, pingMs }));
+  for (const watchListeners of ['true', 1, null]) assert.throws(() => validateMessage({ ...report, watchListeners }));
+  for (const version of [-1, 1.5, '4']) assert.throws(() => validateMessage({ ...report, version }));
+});
 test('origins and hosts are validated independently of forwarded headers', () => {
   const allowed = new Set(['https://music.example']);
   assert.equal(requestAllowed('music.example', 'https://music.example', allowed), true);
