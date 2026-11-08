@@ -6,16 +6,19 @@ import { RoomConnection } from './network.js';
 import { acquireArtwork } from '../private-artwork.js';
 import { readPreference, writePreference } from '../preferences.js';
 import { browserOutputLatency, OutputLatencyEstimator } from './output-latency.js';
+import { AutoStartDelay } from './start-delay.js';
 
 export interface Diagnostics {
   state: SyncState; driftMs: number | null; rate: number; ready: boolean;
   position: number; rtt: number; offset: number; latencyMs: number; version: number;
   latencySource: 'automatic' | 'manual' | 'unavailable';
+  autoDelayMs: number;
 }
 export class PlaybackEngine {
   readonly audio = new Audio();
   readonly loader: TrackLoader;
   private controller = new DriftController();
+  private startDelay = new AutoStartDelay();
   private context: AudioContext | null = null;
   private latencyProbe: AudioContext | null = null;
   private autoLatency = true;
@@ -42,7 +45,7 @@ export class PlaybackEngine {
   private waitingForClock = false;
   enabled = false;
   latencyMs = 0;
-  metrics: Diagnostics = { state: 'waiting', driftMs: null, rate: 1, ready: false, position: 0, rtt: 0, offset: 0, latencyMs: 0, version: 0, latencySource: 'unavailable' };
+  metrics: Diagnostics = { state: 'waiting', driftMs: null, rate: 1, ready: false, position: 0, rtt: 0, offset: 0, latencyMs: 0, version: 0, latencySource: 'unavailable', autoDelayMs: 0 };
   onChange: (metrics: Diagnostics) => void = () => {};
   onError: (message: string) => void = () => {};
   constructor(readonly connection: RoomConnection) {
@@ -89,6 +92,7 @@ export class PlaybackEngine {
   private pageShow = () => { this.recover(); };
   private outputChanged = () => {
     if (!this.autoLatency || this.disposed) return;
+    this.startDelay.reset(); this.metrics.autoDelayMs = 0;
     this.latencyEstimator.reset(); this.metrics.latencySource = 'unavailable';
     this.ensureLatencyProbe(); this.sampleOutputLatency();
   };
@@ -104,7 +108,7 @@ export class PlaybackEngine {
     this.fadeTimer = null; this.finishFade?.(); this.finishFade = null;
     this.waitingForClock = false;
     this.audio.pause(); this.audio.playbackRate = 1;
-    this.controller.reset(); this.metrics.driftMs = null; this.metrics.rate = 1;
+    this.controller.reset(); this.startDelay.stop(); this.metrics.driftMs = null; this.metrics.rate = 1;
     this.setState('waiting');
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   }
@@ -137,6 +141,7 @@ export class PlaybackEngine {
   private applyLatency(latencyMs: number): void {
     latencyMs = Number.isFinite(latencyMs) ? clamp(latencyMs, 0, 2000) : 0;
     if (latencyMs === this.latencyMs) return;
+    this.startDelay.stop();
     this.latencyMs = clamp(latencyMs, 0, 2000); this.metrics.latencyMs = this.latencyMs;
     // Keep the running rate correction. A new output estimate must not restart convergence.
     this.connection.device(this.enabled, this.latencyMs);
@@ -285,7 +290,7 @@ export class PlaybackEngine {
         this.audio.pause(); this.audio.playbackRate = 1; this.audio.currentTime = t.position;
         await this.waitPlayable(this.abort.signal);
         if (operation !== this.operation || this.disposed) return;
-        this.controller.reset(); this.setState('waiting');
+        this.controller.reset(); this.startDelay.stop(); this.setState('waiting');
         this.connection.send({ type: 'ready', version: t.version, trackId: track.id, rttMs: this.connection.clock.rtt });
       } else {
         // A readiness commit or shared seek gets one pipeline target; late joiners catch up from the authoritative clock.
@@ -293,7 +298,7 @@ export class PlaybackEngine {
         if (operation !== this.operation) return;
         this.audio.pause(); this.audio.playbackRate = 1; this.controller.reset();
         this.setState('starting');
-        const pipelineTime = pipelineStart(t.anchorTime, this.latencyMs);
+        const pipelineTime = pipelineStart(t.anchorTime, Math.min(2000, this.latencyMs + this.startDelay.delayMs));
         const localPosition = clamp(t.position + Math.max(0, this.connection.clock.now() - pipelineTime) / 1000,
           0, Math.max(0, track.duration - .01));
         // Seek and finish buffering before the deadline. Ready devices must only play at T.
@@ -304,6 +309,7 @@ export class PlaybackEngine {
         }
         this.schedule(pipelineTime, () => {
           if (operation !== this.operation || this.disposed) return;
+          this.startDelay.begin(); this.lastControl = performance.now();
           this.fadeLevel = 1; this.updateVolume();
           void this.audio.play().then(() => {
             if (operation !== this.operation) return;
@@ -368,6 +374,7 @@ export class PlaybackEngine {
       if (this.enabled && this.connection.connected && this.connection.clock.ready && t.status === 'playing' && t.pauseAt === null &&
           !this.audio.paused && !this.audio.seeking && this.audio.readyState >= 3 && this.connection.clock.now() > t.anchorTime + 100) {
         const drift = audiblePosition(this.audio.currentTime, this.latencyMs, this.audio.playbackRate) - expected;
+        this.metrics.autoDelayMs = this.startDelay.sample(drift * 1000, this.audio.playbackRate, elapsed);
         const result = this.controller.step(drift, elapsed, at);
         this.metrics.driftMs = drift * 1000;
         this.audio.playbackRate = result.rate; this.setState(result.state);
@@ -378,7 +385,7 @@ export class PlaybackEngine {
         try { navigator.mediaSession.setPositionState({ duration, playbackRate: this.audio.playbackRate, position: clamp(expected, 0, duration) }); } catch { /* Unsupported on some mobile browsers. */ }
       }
     }
-    this.connection.send({ type: 'report', driftMs: this.metrics.driftMs, state: this.metrics.state, ready: this.metrics.ready });
+    this.connection.send({ type: 'report', driftMs: this.metrics.driftMs, state: this.metrics.state, ready: this.metrics.ready, autoDelayMs: this.startDelay.delayMs });
     this.onChange({ ...this.metrics });
   }
   private installMediaSession(): void {

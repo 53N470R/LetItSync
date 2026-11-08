@@ -20,7 +20,7 @@ test('live listener updates contain fresh peer ping and drift without broadcasti
   const a = room.devices.get(sessions[0].listenerId) as any;
   const b = room.devices.get(sessions[1].listenerId) as any;
   Object.assign(a, { watchListeners: true, pingMs: 42, pingAt: at, reportAt: at, driftMs: 2, syncState: 'synced' });
-  Object.assign(b, { watchListeners: false, pingMs: 125, pingAt: at, reportAt: at, driftMs: -7, syncState: 'minor correction' });
+  Object.assign(b, { watchListeners: false, pingMs: 125, pingAt: at, reportAt: at, driftMs: -7, syncState: 'minor correction', autoDelayMs: 80 });
   messages.forEach(out => out.splice(0));
   const timeline = structuredClone(room.timeline);
   (room as any).broadcastDiagnostics();
@@ -29,8 +29,9 @@ test('live listener updates contain fresh peer ping and drift without broadcasti
   assert.equal(update.type, 'listeners');
   assert.deepEqual(update.listeners.map((d: any) => d.pingMs), [42, 125]);
   assert.equal(update.listeners[1].driftMs, -7);
+  assert.equal(update.listeners[1].autoDelayMs, 80, 'learned compensation must not replace the measured drift');
   assert.deepEqual(Object.keys(update).sort(), ['listeners', 'type', 'version']);
-  for (const d of update.listeners) assert.deepEqual(Object.keys(d).sort(), ['driftMs', 'id', 'pingMs', 'ready', 'syncState']);
+  for (const d of update.listeners) assert.deepEqual(Object.keys(d).sort(), ['autoDelayMs', 'driftMs', 'id', 'pingMs', 'ready', 'syncState']);
   assert.deepEqual(room.timeline, timeline, 'telemetry must not reschedule playback');
   at += 2100; (room as any).broadcastDiagnostics();
   assert.equal(messages[0].at(-1).listeners[1].pingMs, null, 'stale reports must not show a live ping');

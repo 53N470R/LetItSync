@@ -9,9 +9,9 @@ export interface Timeline {
 }
 export interface Listener {
   id: string; name: string; connected: boolean; active: boolean;
-  ready: boolean; latencyMs: number; driftMs: number | null; syncState: string; pingMs: number | null;
+  ready: boolean; latencyMs: number; autoDelayMs: number; driftMs: number | null; syncState: string; pingMs: number | null;
 }
-export type ListenerDiagnostics = Pick<Listener, 'id' | 'pingMs' | 'driftMs' | 'ready' | 'syncState'>;
+export type ListenerDiagnostics = Pick<Listener, 'id' | 'pingMs' | 'driftMs' | 'ready' | 'syncState' | 'autoDelayMs'>;
 export interface RoomSnapshot {
   code: string; title: string; tracks: Track[]; timeline: Timeline;
   listeners: Listener[]; shuffle: boolean; history: string[]; historyIndex: number; playedIds: string[];
@@ -25,7 +25,7 @@ export type ClientMessage =
   | { type: 'ready'; version: number; trackId: string; rttMs?: number }
   | { type: 'action'; action: Action; version: number; position?: number; trackId?: string; enabled?: boolean }
   | { type: 'device'; active: boolean; latencyMs: number }
-  | { type: 'report'; driftMs: number | null; state: string; ready: boolean; pingMs?: number | null; watchListeners?: boolean; version?: number };
+  | { type: 'report'; driftMs: number | null; state: string; ready: boolean; pingMs?: number | null; watchListeners?: boolean; version?: number; autoDelayMs?: number };
 export type ServerMessage =
   | { type: 'sync-tick' }
   | { type: 'joined'; listenerId: string; room: RoomSnapshot }

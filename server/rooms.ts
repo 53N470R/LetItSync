@@ -74,7 +74,7 @@ export class Room {
   private listeners(): Listener[] {
     const at = now();
     return [...this.devices.values()].filter(d => d.connected).map(d => ({
-      id: d.id, name: d.name, connected: d.connected, active: d.active, ready: d.ready, latencyMs: d.latencyMs,
+      id: d.id, name: d.name, connected: d.connected, active: d.active, ready: d.ready, latencyMs: d.latencyMs, autoDelayMs: d.autoDelayMs,
       driftMs: d.reportAt !== null && at - d.reportAt <= 2000 ? d.driftMs : null,
       pingMs: d.pingAt !== null && at - d.pingAt <= 2000 ? d.pingMs : null, syncState: d.syncState
     }));
@@ -83,7 +83,7 @@ export class Room {
     const watchers = [...this.devices.values()].filter(d => d.connected && d.watchListeners && d.socket);
     if (!watchers.length) return;
     const message = JSON.stringify({ type: 'listeners', version: this.timeline.version,
-      listeners: this.listeners().map(({ id, pingMs, driftMs, ready, syncState }) => ({ id, pingMs, driftMs, ready, syncState })) } satisfies ServerMessage);
+      listeners: this.listeners().map(({ id, pingMs, driftMs, ready, syncState, autoDelayMs }) => ({ id, pingMs, driftMs, ready, syncState, autoDelayMs })) } satisfies ServerMessage);
     for (const d of watchers) send(d.socket!, message);
   }
   broadcast(): void {
@@ -100,7 +100,7 @@ export class Room {
     old?.socket?.close(4001, 'Connected in another tab');
     const d: Device = { id: member.id, name: member.name, socket: ws, connected: true, active,
       latencyMs: clamp(Number(latencyMs) || 0, 0, MAX_LATENCY_MS), ready: false, readyVersion: -1, rttMs: 200, driftMs: null, syncState: 'waiting', lastSeen: now(),
-      pingMs: null, watchListeners: false, reportAt: null, pingAt: null };
+      pingMs: null, watchListeners: false, reportAt: null, pingAt: null, autoDelayMs: 0 };
     this.devices.set(d.id, d);
     this.barrier?.participants.delete(d.id); this.barrier?.ready.delete(d.id);
     if (active) this.barrier?.participants.add(d.id);
@@ -196,7 +196,7 @@ export class Room {
     if (!ready.length) return;
     // One ready listener can start. Late devices catch up without rescheduling the room.
     const rtt = Math.max(...ready.map(device => device.rttMs));
-    const outputDelay = Math.max(...ready.map(device => device.latencyMs));
+    const outputDelay = Math.max(...ready.map(device => Math.min(MAX_LATENCY_MS, device.latencyMs + device.autoDelayMs)));
     this.stored.timeline = { ...this.timeline, status: 'playing', anchorTime: now() + outputDelay + Math.max(100, Math.ceil(rtt * 2)), pauseAt: null };
     this.barrier = null; this.persist(); this.broadcast();
   }
