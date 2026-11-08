@@ -23,7 +23,6 @@ export class PlaybackEngine {
   private latencyProbe: AudioContext | null = null;
   private autoLatency = true;
   private latencyEstimator = new OutputLatencyEstimator();
-  private lastLatencySample = -Infinity;
   private gain: GainNode | null = null;
   private room: RoomSnapshot | null = null;
   private signature = '';
@@ -93,6 +92,7 @@ export class PlaybackEngine {
   private outputChanged = () => {
     if (!this.autoLatency || this.disposed) return;
     this.startDelay.reset(); this.metrics.autoDelayMs = 0;
+    if (!this.audio.paused && this.room?.timeline.status === 'playing') this.startDelay.begin();
     this.latencyEstimator.reset(); this.metrics.latencySource = 'unavailable';
     this.ensureLatencyProbe(); this.sampleOutputLatency();
   };
@@ -141,10 +141,10 @@ export class PlaybackEngine {
   private applyLatency(latencyMs: number): void {
     latencyMs = Number.isFinite(latencyMs) ? clamp(latencyMs, 0, 2000) : 0;
     if (latencyMs === this.latencyMs) return;
-    this.startDelay.stop();
+    this.startDelay.calibrate(latencyMs - this.latencyMs);
     this.latencyMs = clamp(latencyMs, 0, 2000); this.metrics.latencyMs = this.latencyMs;
     // Keep the running rate correction. A new output estimate must not restart convergence.
-    this.connection.device(this.enabled, this.latencyMs);
+    this.connection.device(this.enabled, this.latencyMs, !this.autoLatency);
   }
   private ensureLatencyProbe(): void {
     if (!this.autoLatency || this.disposed || typeof AudioContext === 'undefined') return;
@@ -158,7 +158,6 @@ export class PlaybackEngine {
   }
   private sampleOutputLatency(): void {
     if (!this.autoLatency || this.disposed) return;
-    this.lastLatencySample = performance.now();
     const estimate = this.latencyEstimator.sample(browserOutputLatency(this.latencyProbe, this.latencyProbe === this.context && Boolean(this.gain)));
     if (estimate !== null) { this.metrics.latencySource = 'automatic'; this.applyLatency(estimate); }
   }
@@ -373,7 +372,7 @@ export class PlaybackEngine {
     // Fresh network samples also drive correction when mobile intervals are delayed.
     if (this.disposed || at - this.lastControl < 90) return;
     const elapsed = (at - this.lastControl) / 1000; this.lastControl = at;
-    if (this.enabled && at - this.lastLatencySample >= 1000) this.sampleOutputLatency();
+    if (this.enabled) this.sampleOutputLatency();
     const t = this.room?.timeline;
     this.metrics.rtt = this.connection.clock.rtt; this.metrics.offset = this.connection.clock.offset;
     this.metrics.rate = this.audio.playbackRate;

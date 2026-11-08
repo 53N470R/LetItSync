@@ -83,7 +83,7 @@ export class Room {
     const watchers = [...this.devices.values()].filter(d => d.connected && d.watchListeners && d.socket);
     if (!watchers.length) return;
     const message = JSON.stringify({ type: 'listeners', version: this.timeline.version,
-      listeners: this.listeners().map(({ id, pingMs, driftMs, ready, syncState, autoDelayMs }) => ({ id, pingMs, driftMs, ready, syncState, autoDelayMs })) } satisfies ServerMessage);
+      listeners: this.listeners().map(({ id, pingMs, driftMs, ready, syncState, autoDelayMs, latencyMs }) => ({ id, pingMs, driftMs, ready, syncState, autoDelayMs, latencyMs })) } satisfies ServerMessage);
     for (const d of watchers) send(d.socket!, message);
   }
   broadcast(): void {

@@ -41,6 +41,8 @@ test('live listener reports validate ping, subscription and timeline version', (
   for (const version of [-1, 1.5, '4']) assert.throws(() => validateMessage({ ...report, version }));
   for (const autoDelayMs of [0, 80, 500]) assert.equal(validateMessage({ ...report, autoDelayMs }).type, 'report');
   for (const autoDelayMs of [-1, 501, NaN, Infinity, '80', null]) assert.throws(() => validateMessage({ ...report, autoDelayMs }));
+  for (const latencyMs of [0, 700, 2000]) assert.equal(validateMessage({ ...report, latencyMs }).type, 'report');
+  for (const latencyMs of [-1, 2001, NaN, Infinity, '700', null]) assert.throws(() => validateMessage({ ...report, latencyMs }));
 });
 test('origins and hosts are validated independently of forwarded headers', () => {
   const allowed = new Set(['https://music.example']);

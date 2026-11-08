@@ -31,7 +31,7 @@ test('live listener updates contain fresh peer ping and drift without broadcasti
   assert.equal(update.listeners[1].driftMs, -7);
   assert.equal(update.listeners[1].autoDelayMs, 80, 'learned compensation must not replace the measured drift');
   assert.deepEqual(Object.keys(update).sort(), ['listeners', 'type', 'version']);
-  for (const d of update.listeners) assert.deepEqual(Object.keys(d).sort(), ['autoDelayMs', 'driftMs', 'id', 'pingMs', 'ready', 'syncState']);
+  for (const d of update.listeners) assert.deepEqual(Object.keys(d).sort(), ['autoDelayMs', 'driftMs', 'id', 'latencyMs', 'pingMs', 'ready', 'syncState']);
   assert.deepEqual(room.timeline, timeline, 'telemetry must not reschedule playback');
   at += 2100; (room as any).broadcastDiagnostics();
   assert.equal(messages[0].at(-1).listeners[1].pingMs, null, 'stale reports must not show a live ping');
@@ -69,9 +69,13 @@ test('listener telemetry refreshes the list without applying another playback sn
     connection.connected = true;
     const room = { timeline: { version: 4 }, listeners: [{ id: 'a', pingMs: null }, { id: 'b', pingMs: null }] };
     Socket.instance.message({ type: 'state', room });
+    const beforeAutomaticDelay = Socket.instance.sent.length;
+    connection.device(true, 280, false);
+    assert.equal(Socket.instance.sent.length, beforeAutomaticDelay, 'automatic timing updates must not send full device-change commands');
     (connection as any).setListenerUpdates(true);
     connection.send({ type: 'report', ready: true, driftMs: 1, state: 'synced' });
     assert.equal(Socket.instance.sent.at(-1).watchListeners, true);
+    assert.equal(Socket.instance.sent.at(-1).latencyMs, 280, 'the next compact report must carry the current output delay');
     (connection as any).ping(); const ping = Socket.instance.sent.at(-1);
     at += 15; Socket.instance.message({ type: 'pong', id: ping.id, sent: ping.sent, received: 1000, serverTime: 1000 });
     connection.send({ type: 'report', ready: true, driftMs: 1, state: 'synced' });

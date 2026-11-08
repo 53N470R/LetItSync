@@ -108,6 +108,22 @@ test('real HTTP/WS server isolates rooms and handles hostile requests/uploads', 
     assert.ok(typeof peerTelemetry?.pingMs === 'number' && peerTelemetry.pingMs < 1000, 'peer ping must not require an application report');
     assert.ok(typeof ownTelemetry?.pingMs === 'number' && ownTelemetry.pingMs < 1000, 'server timing must replace a client-supplied ping');
     assert.equal(peerTelemetry.driftMs, null, 'transport ping must not invent an audible drift reading');
+    let stateBroadcasts = 0;
+    const countStates = (raw: WebSocket.RawData) => { if (JSON.parse(String(raw)).type === 'state') stateBroadcasts++; };
+    ws.on('message', countStates);
+    const automaticTiming = new Promise<any>((resolve, reject) => {
+      const timeout = setTimeout(() => { ws.off('message', onTiming); reject(new Error('No compact output timing update')); }, 1500);
+      const onTiming = (raw: WebSocket.RawData) => {
+        const message = JSON.parse(String(raw));
+        const listener = message.type === 'listeners' && message.listeners.find((d: any) => d.id === a.listenerId);
+        if (listener?.latencyMs === 700 && listener.autoDelayMs === 80) { clearTimeout(timeout); ws.off('message', onTiming); resolve(listener); }
+      };
+      ws.on('message', onTiming);
+    });
+    ws.send(JSON.stringify({ type: 'report', version: liveRoom.timeline.version, ready: false, driftMs: null, state: 'waiting', watchListeners: true, latencyMs: 700, autoDelayMs: 80 }));
+    assert.equal((await automaticTiming).latencyMs, 700);
+    assert.equal(stateBroadcasts, 0, '100ms output reports must not broadcast full room snapshots');
+    ws.off('message', countStates);
     const failure = new WebSocket(url.replace('http', 'ws') + '/ws', { origin: 'https://evil.example' }); sockets.push(failure);
     failure.on('error', () => {}); await new Promise(resolve => failure.once('close', resolve));
     ws.send('null');

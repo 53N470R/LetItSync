@@ -65,7 +65,8 @@ test('Android automatic output changes notify the server without rerouting, rest
     const audio = engine.audio as unknown as AudioOutput;
     await audio.play(); const before = [audio.starts, audio.pauses, audio.seeks];
     Probe.instance.outputLatency = .7;
-    (engine as any).sampleOutputLatency(); (engine as any).sampleOutputLatency(); (engine as any).sampleOutputLatency();
+    let at = performance.now(); t.mock.method(performance, 'now', () => at);
+    for (let tick = 0; tick < 3; tick++) { at += 100; (engine as any).control(); }
     assert.equal(engine.latencyMs, 700); assert.equal(reports.at(-1), 700);
     engine.setLatency(123); Probe.instance.outputLatency = .012;
     (engine as any).sampleOutputLatency();

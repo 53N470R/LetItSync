@@ -101,7 +101,7 @@ export class RoomConnection {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     if (message.type === 'report' && !this.connected) return false;
     const payload = message.type === 'report' ? { ...message, watchListeners: this.watchListeners,
-      pingMs: performance.now() - this.pingAt <= 2000 ? this.pingMs : null, version: this.room?.timeline.version } : message;
+      pingMs: performance.now() - this.pingAt <= 2000 ? this.pingMs : null, version: this.room?.timeline.version, latencyMs: this.latencyMs } : message;
     this.ws.send(JSON.stringify(payload)); return true;
   }
   setListenerUpdates(enabled: boolean): void { this.watchListeners = enabled; }
@@ -109,9 +109,9 @@ export class RoomConnection {
     if (!this.room || !this.connected) { this.onError('Reconnecting to your room. Try again once connected.'); return; }
     this.send({ type: 'action', action, version: this.room.timeline.version, ...extra });
   }
-  device(active: boolean, latencyMs: number): void {
+  device(active: boolean, latencyMs: number, announce = true): void {
     this.active = active; this.latencyMs = latencyMs;
-    this.send({ type: 'device', active, latencyMs });
+    if (announce) this.send({ type: 'device', active, latencyMs });
   }
   recover(resetClock = false): void {
     if (this.connected) {
