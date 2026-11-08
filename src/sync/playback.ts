@@ -297,7 +297,8 @@ export class PlaybackEngine {
         if (operation !== this.operation) return;
         this.audio.pause(); this.audio.playbackRate = 1; this.controller.reset();
         this.setState('starting');
-        const pipelineTime = pipelineStart(t.anchorTime, Math.min(2000, this.latencyMs + this.startDelay.delayMs));
+        const startLeadMs = this.startDelay.nextStartMs();
+        const pipelineTime = pipelineStart(t.anchorTime, Math.min(2000, this.latencyMs + startLeadMs));
         let feedTime = pipelineTime;
         const positionAt = (time: number) => clamp(t.position + Math.max(0, time - pipelineTime) / 1000,
           0, Math.max(0, track.duration - .01));
@@ -318,7 +319,7 @@ export class PlaybackEngine {
         // Prepared devices keep the shared deadline. All catch-up seeks finish while paused.
         this.schedule(feedTime, () => {
           if (operation !== this.operation || this.disposed) return;
-          this.startDelay.begin(); this.lastControl = performance.now();
+          this.startDelay.begin(startLeadMs); this.lastControl = performance.now();
           this.fadeLevel = 1; this.updateVolume();
           void this.audio.play().then(() => {
             if (operation !== this.operation) return;

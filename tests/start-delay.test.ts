@@ -23,6 +23,27 @@ test('compensation keeps responding to every 100ms sample after thirty seconds',
   assert.equal(delay.delayMs, 40, 'compensation must also decrease during the same song');
 });
 
+test('two consistent readings update compensation in 200ms without accepting a single spike', () => {
+  const delay = new AutoStartDelay(); delay.begin();
+  delay.sample(-80, 1, .1); delay.sample(-81, 1, .1);
+  assert.ok(delay.delayMs >= 80 && delay.delayMs <= 81);
+  delay.sample(-400, 1, .1);
+  assert.ok(delay.delayMs >= 80 && delay.delayMs <= 81, 'one outlier must not change compensation');
+  delay.sample(-140, 1, .1); delay.sample(-141, 1, .1);
+  assert.ok(delay.delayMs >= 140 && delay.delayMs <= 141, 'a consistent new delay must take effect after two samples');
+});
+
+test('a one-time lag cannot carry an unconfirmed large lead into the next song', () => {
+  const delay = new AutoStartDelay(); delay.begin();
+  delay.sample(-160, 1, .1); delay.sample(-160, 1, .1);
+  assert.equal(delay.delayMs, 160, 'live compensation must still respond quickly');
+  assert.equal(delay.nextStartMs(), 80, 'reserve headroom for an unconfirmed startup change');
+  delay.begin(delay.nextStartMs());
+  delay.sample(60, 1, .1); delay.sample(60, 1, .1);
+  assert.equal(delay.delayMs, 20, 'learn from the lead actually applied to the next song');
+  assert.equal(delay.nextStartMs(), 20);
+});
+
 test('hardware calibration rebases continuous feedback without double-counting the delay', () => {
   const delay = new AutoStartDelay(); delay.begin();
   for (let i = 0; i < 10; i++) delay.sample(-80, 1, .1);
