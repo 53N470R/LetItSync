@@ -96,6 +96,7 @@ test('changing output delay, recovering and correcting drift never interrupt an 
     assert.equal(audio.seeks, preparedSeeks, 'ready audio must not seek again at its scheduled start');
     room.timeline.version++;
     await engine.apply(room);
+    await new Promise(resolve => setTimeout(resolve, 180));
     const before = { starts: audio.starts, pauses: audio.pauses, seeks: audio.seeks, volume: audio.volume };
     engine.setLatency(700);
     await new Promise(resolve => setTimeout(resolve, 140));

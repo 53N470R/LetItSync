@@ -299,15 +299,25 @@ export class PlaybackEngine {
         this.audio.pause(); this.audio.playbackRate = 1; this.controller.reset();
         this.setState('starting');
         const pipelineTime = pipelineStart(t.anchorTime, Math.min(2000, this.latencyMs + this.startDelay.delayMs));
-        const localPosition = clamp(t.position + Math.max(0, this.connection.clock.now() - pipelineTime) / 1000,
+        let feedTime = pipelineTime;
+        const positionAt = (time: number) => clamp(t.position + Math.max(0, time - pipelineTime) / 1000,
           0, Math.max(0, track.duration - .01));
-        // Seek and finish buffering before the deadline. Ready devices must only play at T.
-        if (Math.abs(this.audio.currentTime - localPosition) > .001) {
-          this.audio.currentTime = localPosition;
-          await this.waitPlayable(this.abort.signal);
-          if (operation !== this.operation || this.disposed) return;
+        // A late device must prepare a future position; seeking to "now" starts it one seek behind.
+        if (Math.abs(this.audio.currentTime - positionAt(this.connection.clock.now())) > .001) {
+          let preparationMs = 150;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const before = this.connection.clock.now();
+            feedTime = Math.max(pipelineTime, before + preparationMs);
+            this.audio.currentTime = positionAt(feedTime);
+            await this.waitPlayable(this.abort.signal);
+            if (operation !== this.operation || this.disposed) return;
+            const after = this.connection.clock.now();
+            if (after <= feedTime - 10) break;
+            preparationMs = Math.max(150, after - before + 100);
+          }
         }
-        this.schedule(pipelineTime, () => {
+        // Prepared devices keep the shared deadline. All catch-up seeks finish while paused.
+        this.schedule(feedTime, () => {
           if (operation !== this.operation || this.disposed) return;
           this.startDelay.begin(); this.lastControl = performance.now();
           this.fadeLevel = 1; this.updateVolume();

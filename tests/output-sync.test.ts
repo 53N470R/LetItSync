@@ -133,6 +133,7 @@ test('client scheduler aligns simulated speaker, wired and Bluetooth outputs wit
     }
     const late = new PlaybackEngine(engines[0].connection); engines.push(late);
     late.enabled = true; late.setLatency(700); await late.apply(fixture);
+    await new Promise(resolve => setTimeout(resolve, 180));
     const lateExpected = 30 + (performance.now() - fixture.timeline.anchorTime) / 1000;
     assert.ok(Math.abs(audiblePosition(late.audio.currentTime, 700) - lateExpected) < .03, 'late Bluetooth output catches up');
     const local = engines[0];
