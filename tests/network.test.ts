@@ -13,6 +13,7 @@ test('reconnecting accepts a restart checkpoint with a lower version and ignores
   }
   Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: Socket });
   Object.defineProperty(globalThis, 'location', { configurable: true, value: { protocol: 'https:', host: 'letitsync.example' } });
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const connection = new RoomConnection({ code: 'TEST', token: 'A'.repeat(43), listenerId: 'test', name: 'test' });
   const versions: number[] = []; connection.onRoom = room => versions.push(room.timeline.version);
   try {
@@ -20,6 +21,9 @@ test('reconnecting accepts a restart checkpoint with a lower version and ignores
     connection.connect(); const next = Socket.instances[1]; next.message('joined', 32); next.message('state', 33);
     first.message('state', 80); first.onclose?.({ code: 4001 });
     assert.deepEqual(versions, [40, 32, 33]); assert.equal(connection.connected, true);
+    const before = next.sent.filter(message => message.type === 'ping').length;
+    t.mock.timers.tick(100);
+    assert.equal(next.sent.filter(message => message.type === 'ping').length, before + 1, 'measure ping every 100ms');
     let at = 1000; t.mock.method(performance, 'now', () => at);
     assert.equal(connection.pingMs, null);
     for (const rtt of [120, 500]) {

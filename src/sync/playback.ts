@@ -72,7 +72,6 @@ export class PlaybackEngine {
   private playing = () => { this.metrics.ready = true; };
   private visibility = () => {
     if (document.hidden) {
-      this.audio.playbackRate = 1; this.controller.reset();
       // Finish an in-flight fade before Chrome can suspend its chained timers.
       if (this.finishFade) {
         if (this.fadeTimer) clearTimeout(this.fadeTimer); this.fadeTimer = null;
@@ -135,7 +134,7 @@ export class PlaybackEngine {
     latencyMs = Number.isFinite(latencyMs) ? clamp(latencyMs, 0, 2000) : 0;
     if (latencyMs === this.latencyMs) return;
     this.latencyMs = clamp(latencyMs, 0, 2000); this.metrics.latencyMs = this.latencyMs;
-    this.controller.reset(); this.audio.playbackRate = 1;
+    // Keep the running rate correction. A new output estimate must not restart convergence.
     this.connection.device(this.enabled, this.latencyMs);
   }
   private ensureLatencyProbe(): void {
@@ -359,7 +358,7 @@ export class PlaybackEngine {
       const expected = roomPosition(t, this.connection.clock.now(), duration);
       this.metrics.position = expected;
       if (this.enabled && this.connection.connected && this.connection.clock.ready && t.status === 'playing' && t.pauseAt === null &&
-          !this.audio.paused && !this.audio.seeking && this.audio.readyState >= 3 && this.connection.clock.now() > t.anchorTime + 100 && !document.hidden) {
+          !this.audio.paused && !this.audio.seeking && this.audio.readyState >= 3 && this.connection.clock.now() > t.anchorTime + 100) {
         const drift = audiblePosition(this.audio.currentTime, this.latencyMs, this.audio.playbackRate) - expected;
         const result = this.controller.step(drift, elapsed, at);
         this.metrics.driftMs = drift * 1000;

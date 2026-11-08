@@ -15,7 +15,6 @@ export class RoomConnection {
   private retries = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pinger: ReturnType<typeof setInterval> | null = null;
-  private burst: ReturnType<typeof setInterval> | null = null;
   private pingId = 0;
   private pendingPings = new Map<number, number>();
   private active = false;
@@ -52,8 +51,6 @@ export class RoomConnection {
       if (message.type === 'joined') {
         this.connected = true; this.retries = 0; this.onConnection(true);
         this.refreshClock();
-        if (this.pinger) clearInterval(this.pinger);
-        this.pinger = setInterval(() => this.ping(), 1000);
       }
       if (message.type === 'joined' || message.type === 'state' || message.type === 'stale') {
         // A restarted authority can restore an older checkpoint; the fresh join starts its version scope.
@@ -69,7 +66,6 @@ export class RoomConnection {
       this.connected = false; this.onConnection(false);
       this.pingMs = null;
       if (this.pinger) clearInterval(this.pinger);
-      if (this.burst) clearInterval(this.burst);
       if (event.code === 4001) { this.disposed = true; this.onError('This session is now playing in another tab.'); this.onExpired(); }
       if (!this.disposed) this.timer = setTimeout(() => this.connect(), Math.min(15_000, 500 * 2 ** this.retries++) + Math.random() * 300);
     };
@@ -80,9 +76,10 @@ export class RoomConnection {
     this.pendingPings.set(id, sent); this.send({ type: 'ping', id, sent });
   }
   refreshClock(): void {
-    if (this.burst) clearInterval(this.burst);
-    let count = 0; this.ping();
-    this.burst = setInterval(() => { this.ping(); if (++count >= 8 && this.burst) { clearInterval(this.burst); this.burst = null; } }, 200);
+    if (!this.connected || this.disposed) return;
+    if (this.pinger) clearInterval(this.pinger);
+    this.ping();
+    this.pinger = setInterval(() => this.ping(), 100);
   }
   send(message: ClientMessage): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
@@ -109,7 +106,6 @@ export class RoomConnection {
     this.disposed = true;
     if (this.timer) clearTimeout(this.timer);
     if (this.pinger) clearInterval(this.pinger);
-    if (this.burst) clearInterval(this.burst);
     this.ws?.close();
   }
 }

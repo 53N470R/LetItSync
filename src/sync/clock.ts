@@ -21,7 +21,7 @@ export class ServerClock {
     this.rtt = best.reduce((sum, s) => sum + s.rtt, 0) / best.length;
     if (!this.ready) this.offset = target;
     else {
-      const limit = Math.max(.15, (received - this.lastUpdate) * .001);
+      const limit = Math.max(0, received - this.lastUpdate) * .001;
       this.offset += clamp((target - this.offset) * .15, -limit, limit);
     }
     this.ready = this.samples.length >= 3;

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { DriftController } from '../src/sync/controller.js';
+import { ServerClock } from '../src/sync/clock.js';
 import type { RoomSnapshot } from '../shared/protocol.js';
 
 test('drift outside the per-device 5ms budget is never labeled synchronized', () => {
@@ -91,6 +92,15 @@ test('changing output delay, recovering and correcting drift never interrupt an 
     // Simulate a large timing error without touching the audio stream.
     room.timeline.anchorTime -= 2500;
     for (let i = 0; i < 100; i++) { at += 100; (engine as any).control(); }
+    const correctingRate = audio.playbackRate;
+    assert.notEqual(correctingRate, 1);
+    engine.setLatency(650);
+    assert.equal(audio.playbackRate, correctingRate, 'latency updates must preserve ongoing drift correction');
+    (globalThis.document as any).hidden = true;
+    globalThis.document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(audio.playbackRate, correctingRate, 'locking the phone must not disable correction');
+    engine.metrics.driftMs = null; at += 100; (engine as any).control();
+    assert.notEqual(engine.metrics.driftMs, null, 'hidden playback must continue checking drift');
     await new Promise(resolve => setTimeout(resolve, 140));
     assert.equal(audio.starts, before.starts); assert.equal(audio.pauses, before.pauses);
     assert.equal(audio.seeks, before.seeks); assert.equal(audio.volume, before.volume);
@@ -101,4 +111,18 @@ test('changing output delay, recovering and correcting drift never interrupt an 
       if (original) Object.defineProperty(globalThis, key, original); else Reflect.deleteProperty(globalThis, key);
     }
   }
+});
+
+test('100ms clock samples keep offset correction bounded by elapsed time', () => {
+  const clock = new ServerClock();
+  for (let i = 0; i < 3; i++) clock.record(i * 100, i * 100 + 20, i * 100 + 10, i * 100 + 10);
+  assert.equal(clock.ready, true);
+  for (let i = 3; i < 100; i++) {
+    const before = clock.offset;
+    clock.record(i * 100, i * 100 + 20, i * 100 + 15, i * 100 + 15);
+    assert.ok(Math.abs(clock.offset - before) <= .100001, 'faster polling must not amplify clock corrections');
+  }
+  const before = clock.offset;
+  clock.record(10_000, 10_800, 10_700, 10_700);
+  assert.equal(clock.offset, before, 'a ping spike must not jump the clock');
 });
