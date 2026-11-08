@@ -38,6 +38,8 @@ Opening the listener list subscribes to a compact 100 ms WebSocket diagnostics f
 
 Playback deadlines are retained as pending actions and checked by incoming clock replies, native media events and the timer fallback. Thus a suspended page timer alone cannot hold a prepared next track until unlock; each action runs once. Ended audio requests authority state without independently advancing the shared queue. Correction and drift reporting require the locally loaded track to match the authority, and loading clears stale drift. Active-device progress and Media Session position use the local audible playhead; native timeupdate events can refresh it without an interval. Seek drafts clear after all range keys, lost pointer capture, blur, visibility changes and timeline changes. A fully frozen browser context still cannot execute page code until the OS resumes it.
 
+Android unlocks two native media elements from the same user gesture. During a track change, the current stream keeps playing while the other element loads, seeks and waits for the authoritative start deadline. The old stream stops only after the replacement starts; the elements then exchange roles. This avoids intentionally releasing the last active native player during Next preparation. Only the replacement feeds timeline telemetry, so the previous song cannot contaminate drift. Volume and Mute apply to both outputs during the handoff; Pause, cancellation, errors and disposal stop the retained stream. Concurrent first-touch and Enable requests share one unlock operation. Desktop and iOS retain their existing playback paths. Real Android screen-lock and audio-focus behavior still requires physical-device verification.
+
 ## Modules
 
 | Path | Responsibility |

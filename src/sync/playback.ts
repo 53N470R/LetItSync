@@ -15,7 +15,12 @@ export interface Diagnostics {
   autoDelayMs: number;
 }
 export class PlaybackEngine {
-  readonly audio = new Audio();
+  private activeAudio = new Audio();
+  get audio(): HTMLAudioElement { return this.activeAudio; }
+  private standbyAudio: HTMLAudioElement | null = null;
+  private retiringAudio: HTMLAudioElement | null = null;
+  private unlocking: Promise<void> | null = null;
+  private readonly nativeMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   readonly loader: TrackLoader;
   private controller = new DriftController();
   private startDelay = new AutoStartDelay();
@@ -56,11 +61,7 @@ export class PlaybackEngine {
     // Continuous resampling applies the bounded correction without switching stretch modes.
     this.audio.preservesPitch = false;
     this.audio.setAttribute('playsinline', ''); this.updateVolume();
-    this.audio.addEventListener('error', this.audioError);
-    this.audio.addEventListener('waiting', this.buffering);
-    this.audio.addEventListener('playing', this.playing);
-    this.audio.addEventListener('timeupdate', this.timeUpdate);
-    this.audio.addEventListener('ended', this.ended);
+    this.bindAudio(this.audio, true);
     this.controlTimer = setInterval(() => this.control(), 100);
     document.addEventListener('visibilitychange', this.visibility);
     window.addEventListener('pageshow', this.pageShow);
@@ -74,11 +75,32 @@ export class PlaybackEngine {
     };
     this.installMediaSession();
   }
+  private bindAudio(audio: HTMLAudioElement, bind: boolean): void {
+    const method = bind ? 'addEventListener' : 'removeEventListener';
+    audio[method]('error', this.audioError); audio[method]('waiting', this.buffering);
+    audio[method]('playing', this.playing); audio[method]('timeupdate', this.timeUpdate);
+    audio[method]('ended', this.ended);
+  }
+  private beginNativeHandoff(): void {
+    if (!this.nativeMobile || !this.standbyAudio || this.retiringAudio || (this.audio.paused && !this.audio.ended)) return;
+    // The old stream keeps Android's media session active while the prepared one waits for its deadline.
+    this.retiringAudio = this.audio; this.bindAudio(this.retiringAudio, false);
+    this.activeAudio = this.standbyAudio; this.standbyAudio = null;
+    this.bindAudio(this.audio, true); this.updateVolume();
+  }
+  private finishNativeHandoff(): void {
+    if (!this.retiringAudio) return;
+    this.retiringAudio.pause(); this.retiringAudio.playbackRate = 1;
+    this.standbyAudio = this.retiringAudio; this.retiringAudio = null;
+  }
   private audioError = () => {
     if (!this.disposed) { this.setState('waiting'); this.onError('Your browser could not play this audio format. Try MP3, AAC/M4A or WAV.'); }
   };
   private buffering = () => { if (this.enabled) { this.metrics.ready = false; this.metrics.driftMs = null; this.setState('loading'); } };
-  private playing = () => { this.metrics.ready = this.loader.currentId !== null && this.loader.currentId === this.room?.timeline.trackId; };
+  private playing = () => {
+    this.metrics.ready = this.loader.currentId !== null && this.loader.currentId === this.room?.timeline.trackId;
+    this.finishNativeHandoff();
+  };
   private timeUpdate = () => { this.control(); };
   private ended = () => {
     if (this.disposed) return;
@@ -120,7 +142,7 @@ export class PlaybackEngine {
     if (this.fadeTimer) clearTimeout(this.fadeTimer);
     this.fadeTimer = null; this.finishFade?.(); this.finishFade = null;
     this.waitingForClock = false;
-    this.audio.pause(); this.audio.playbackRate = 1;
+    this.audio.pause(); this.finishNativeHandoff(); this.audio.playbackRate = 1;
     this.controller.reset(); this.startDelay.stop(); this.metrics.driftMs = null; this.metrics.rate = 1;
     this.setState('waiting');
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
@@ -138,6 +160,7 @@ export class PlaybackEngine {
     this.audio.muted = this.volume === 0;
     if (this.gain) { this.audio.volume = this.volume; this.gain.gain.value = this.fadeLevel; }
     else this.audio.volume = this.volume * this.fadeLevel;
+    if (this.retiringAudio) { this.retiringAudio.muted = this.volume === 0; this.retiringAudio.volume = this.volume; }
   }
   setVolume(volume: number): void {
     this.volume = clamp(volume, 0, 1); this.updateVolume(); writePreference('letitsync-volume', String(this.volume));
@@ -174,8 +197,13 @@ export class PlaybackEngine {
     const estimate = this.latencyEstimator.sample(browserOutputLatency(this.latencyProbe, this.latencyProbe === this.context && Boolean(this.gain)));
     if (estimate !== null) { this.metrics.latencySource = 'automatic'; this.applyLatency(estimate); }
   }
-  // Called directly from a tap: keep one native media element for mobile background playback.
-  async unlock(): Promise<void> {
+  // Unlock both native players from the same tap; a later locked-screen handoff must not need another gesture.
+  unlock(): Promise<void> {
+    if (this.enabled) return Promise.resolve();
+    this.unlocking ??= this.unlockAudio().finally(() => { this.unlocking = null; });
+    return this.unlocking;
+  }
+  private async unlockAudio(): Promise<void> {
     if (this.enabled) return;
     if (!this.audio.src) {
       const wav = new ArrayBuffer(44 + 1600); const view = new DataView(wav);
@@ -188,8 +216,16 @@ export class PlaybackEngine {
     }
     this.audio.muted = true;
     const play = this.audio.play();
+    let standbyPlay: Promise<void> | null = null;
+    if (/Android/i.test(navigator.userAgent)) {
+      this.standbyAudio ??= new Audio();
+      this.standbyAudio.preload = 'auto'; this.standbyAudio.preservesPitch = false;
+      this.standbyAudio.setAttribute('playsinline', ''); this.standbyAudio.muted = true;
+      this.standbyAudio.src = this.silentUrl || this.audio.src;
+      standbyPlay = this.standbyAudio.play();
+    }
     // A gain graph gives desktop fades precise audio-clock ramps. Native phone audio avoids background graph suspension.
-    if (!/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+    if (!this.nativeMobile) {
       try {
         if (!this.context) {
           this.context = new AudioContext({ latencyHint: 'playback' });
@@ -200,8 +236,9 @@ export class PlaybackEngine {
       } catch { /* Native audio is still available. */ }
     }
     this.ensureLatencyProbe();
-    try { await play; }
-    catch { this.audio.muted = false; this.setState('enable audio'); throw new Error('Tap Enable audio to allow music playback on this device.'); }
+    try { await Promise.all([play, standbyPlay]); }
+    catch { this.audio.pause(); this.standbyAudio?.pause(); this.audio.muted = false; this.setState('enable audio'); throw new Error('Tap Enable audio to allow music playback on this device.'); }
+    this.standbyAudio?.pause();
     this.audio.pause(); this.audio.muted = false; this.enabled = true; this.updateVolume();
     this.sampleOutputLatency();
     this.connection.device(true, this.latencyMs);
@@ -289,7 +326,7 @@ export class PlaybackEngine {
     this.metrics.driftMs = null;
     this.cancelSchedule(); this.abort?.abort(); this.abort = new AbortController();
     const track = room.tracks.find(track => track.id === t.trackId);
-    if (!track) { this.audio.pause(); this.metrics.ready = false; this.setState('waiting'); return; }
+    if (!track) { this.audio.pause(); this.finishNativeHandoff(); this.metrics.ready = false; this.setState('waiting'); return; }
     if (!this.enabled) { this.setState('enable audio'); return; }
     try {
       if (this.loader.currentId !== track.id || this.audio.readyState < 3) {
@@ -297,7 +334,8 @@ export class PlaybackEngine {
         // Retain native playback/notification ownership while downloading the next track.
         const url = await this.loader.load(track);
         if (operation !== this.operation || this.disposed) return;
-        await this.fade(0, 35);
+        this.beginNativeHandoff();
+        if (!this.retiringAudio) await this.fade(0, 35);
         if (operation !== this.operation || this.disposed) return;
         this.audio.pause();
         this.loader.currentId = track.id; this.audio.src = url; this.audio.load();
@@ -307,7 +345,7 @@ export class PlaybackEngine {
       }
       this.metrics.ready = true;
       if (t.status === 'preparing') {
-        await this.fade(0, 35);
+        if (!this.retiringAudio) await this.fade(0, 35);
         if (operation !== this.operation) return;
         this.audio.pause(); this.audio.playbackRate = 1; this.audio.currentTime = t.position;
         await this.waitPlayable(this.abort.signal);
@@ -316,7 +354,7 @@ export class PlaybackEngine {
         this.connection.send({ type: 'ready', version: t.version, trackId: track.id, rttMs: this.connection.clock.rtt });
       } else {
         // A readiness commit or shared seek gets one pipeline target; late joiners catch up from the authoritative clock.
-        await this.fade(0, 35);
+        if (!this.retiringAudio) await this.fade(0, 35);
         if (operation !== this.operation) return;
         this.audio.pause(); this.audio.playbackRate = 1; this.controller.reset();
         this.setState('starting');
@@ -346,11 +384,13 @@ export class PlaybackEngine {
           this.fadeLevel = 1; this.updateVolume();
           void this.audio.play().then(() => {
             if (operation !== this.operation) return;
+            this.finishNativeHandoff();
             this.setState('starting');
             if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
             if (t.pauseAt !== null) this.schedule(pipelineStart(t.pauseAt, this.latencyMs), () => this.audio.pause());
           }).catch(() => {
             if (operation !== this.operation || this.disposed) return;
+            this.finishNativeHandoff();
             this.enabled = false; this.connection.device(false, this.latencyMs); this.setState('enable audio');
             this.onError('Tap Enable audio to resume on this device.');
           });
@@ -359,6 +399,7 @@ export class PlaybackEngine {
       this.preloadNext(room);
     } catch (e) {
       if (operation !== this.operation || this.disposed || (e as Error).name === 'AbortError') return;
+      this.finishNativeHandoff();
       this.signature = ''; this.setState('waiting'); this.onError((e as Error).message);
     }
   }
@@ -446,10 +487,10 @@ export class PlaybackEngine {
     if (this.fadeTimer) clearTimeout(this.fadeTimer); this.finishFade?.(); clearInterval(this.controlTimer);
     document.removeEventListener('visibilitychange', this.visibility); window.removeEventListener('pageshow', this.pageShow); window.removeEventListener('online', this.pageShow);
     navigator.mediaDevices?.removeEventListener('devicechange', this.outputChanged);
-    this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load();
-    this.audio.removeEventListener('error', this.audioError); this.audio.removeEventListener('waiting', this.buffering);
-    this.audio.removeEventListener('playing', this.playing); this.audio.removeEventListener('timeupdate', this.timeUpdate);
-    this.audio.removeEventListener('ended', this.ended); this.loader.dispose(); void this.context?.close();
+    this.finishNativeHandoff();
+    this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load(); this.bindAudio(this.audio, false);
+    if (this.standbyAudio) { this.standbyAudio.pause(); this.standbyAudio.removeAttribute('src'); this.standbyAudio.load(); this.standbyAudio = null; }
+    this.loader.dispose(); void this.context?.close();
     if (this.latencyProbe !== this.context) void this.latencyProbe?.close();
     if (this.silentUrl) URL.revokeObjectURL(this.silentUrl);
     if ('mediaSession' in navigator) {
