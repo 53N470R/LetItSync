@@ -1,1 +1,17 @@
-{"id":"/","name":"LetItSync — Listen to Music Together in Sync","short_name":"LetItSync","description":"Synchronized group music playback across devices with output and Bluetooth latency compensation.","start_url":"/","scope":"/","lang":"en","display":"standalone","background_color":"#000000","theme_color":"#000000","icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}
+{
+  "name": "LetItSync",
+  "short_name": "LetItSync",
+  "description": "Listen to music together, perfectly in sync, on every device.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f6f5f2",
+  "theme_color": "#0e0e0f",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/icons/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

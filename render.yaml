@@ -1,31 +1,19 @@
+# Render Blueprint: New > Blueprint > pick this repo. Render asks for the two Supabase values.
 services:
   - type: web
     name: letitsync
     runtime: node
     plan: free
-    buildCommand: npm ci --include=dev && npm run build
-    startCommand: npm start
+    region: singapore   # closest to India (and to a Supabase project in Mumbai)
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
     healthCheckPath: /healthz
     envVars:
       - key: NODE_VERSION
-        value: 24.19.0
-      - key: NODE_ENV
-        value: production
-      - key: DATA_DIR
-        value: /tmp/letitsync
-      - key: APP_ORIGIN
-        sync: false
-      - key: STORAGE_BACKEND
-        value: supabase
+        value: "22"
       - key: SUPABASE_URL
         sync: false
-      - key: SUPABASE_SERVICE_ROLE_KEY
+      - key: SUPABASE_SERVICE_KEY
         sync: false
       - key: SUPABASE_BUCKET
-        value: letitsync-audio
-      - key: MAX_UPLOAD_MB
-        value: "25"
-      - key: MAX_ROOM_MB
-        value: "200"
-      - key: MAX_LIBRARY_MB
-        value: "800"
+        value: letitsync

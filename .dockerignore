@@ -1,14 +1,3 @@
 node_modules
-dist
 data
-.git
-.env
-.env.*
-.npm-cache
-.credentials
-.local
-*.log
-*.zip
-tests
-docs
-supabase
+.claude

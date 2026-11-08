@@ -1,10 +1,8 @@
 node_modules/
-.npm-cache/
-.local/
-dist/
 data/
-.env
-.env.*
-!.env.example
-.credentials/
+.claude/
 *.log
+.env
+for-github/
+LetItSync-for-github.zip
+backups/

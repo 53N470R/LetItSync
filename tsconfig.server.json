@@ -1,6 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": { "noEmit": false, "outDir": "dist", "rootDir": ".", "sourceMap": false },
-  "include": ["server", "shared"],
-  "exclude": ["src", "vite.config.ts"]
-}
