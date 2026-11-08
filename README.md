@@ -14,7 +14,7 @@ Listen to music with friends on different phones and computers, in sync.
 
 ## Run it
 
-You need [Node.js](https://nodejs.org) 18 or newer.
+You need [Node.js](https://nodejs.org) 22 or newer.
 
 ```bash
 npm install
@@ -63,6 +63,12 @@ Open that link on every phone, then **Add to Home Screen** (iPhone: Share → Ad
 - **Waking up:** if nobody has used it for 15 minutes, Render puts it to sleep. The first person to open it waits about a minute. Once you're all in a room, the phones keep it awake.
 - **Space:** Supabase free gives 1 GB, roughly 150–250 songs. Songs must be under 50 MB each.
 - **Updates:** to change the app later, commit and `git push`; Render redeploys by itself.
+
+## Deploy on Voroa
+
+Configure the service with Node.js 22, build command `npm ci --omit=dev && npm run build`, start command `npm start`, and health check path `/healthz`.
+
+The app serves `public/` directly. `npm run build` checks JavaScript syntax; no compiled output directory is needed. If the build log reports Node 18 despite selecting Node 22, the build runtime still needs correcting in the hosting settings. Use the included Node 22 Dockerfile if the native runtime cannot be changed.
 
 ## Other ways to run it
 

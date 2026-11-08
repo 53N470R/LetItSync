@@ -5,11 +5,12 @@
   "type": "module",
   "main": "server.js",
   "scripts": {
+    "build": "node --check server.js && node --check storage.js && node --check public/app.js && node --check public/sw.js && node --check scripts/make-icons.mjs && node --check scripts/tag-songs.mjs",
     "start": "node server.js",
     "icons": "node scripts/make-icons.mjs"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "dependencies": {
     "express": "^5.2.1",
