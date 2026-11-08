@@ -1,0 +1,343 @@
+import type { RoomSnapshot, Track } from '../../shared/protocol.js';
+import { audiblePosition, clamp, pipelineStart, roomPosition } from '../../shared/protocol.js';
+import { DriftController, type SyncState } from './controller.js';
+import { TrackLoader } from './loader.js';
+import { RoomConnection } from './network.js';
+import { acquireArtwork } from '../private-artwork.js';
+import { readPreference, writePreference } from '../preferences.js';
+
+export interface Diagnostics {
+  state: SyncState; driftMs: number | null; rate: number; ready: boolean;
+  position: number; rtt: number; offset: number; latencyMs: number; version: number;
+}
+export class PlaybackEngine {
+  readonly audio = new Audio();
+  readonly loader: TrackLoader;
+  private controller = new DriftController();
+  private context: AudioContext | null = null;
+  private gain: GainNode | null = null;
+  private room: RoomSnapshot | null = null;
+  private signature = '';
+  private operation = 0;
+  private abort: AbortController | null = null;
+  private scheduled: ReturnType<typeof setTimeout> | null = null;
+  private fadeTimer: ReturnType<typeof setTimeout> | null = null;
+  private finishFade: (() => void) | null = null;
+  private preloadedId: string | null = null;
+  private silentUrl: string | null = null;
+  private controlTimer: ReturnType<typeof setInterval>;
+  private lastControl = performance.now();
+  private lastReport = 0;
+  private volume = readPreference('letitsync-volume', .8);
+  private fadeLevel = 1;
+  private disposed = false;
+  private artworkRelease: (() => void) | null = null;
+  private waitingForClock = false;
+  enabled = false;
+  latencyMs = 0;
+  metrics: Diagnostics = { state: 'waiting', driftMs: null, rate: 1, ready: false, position: 0, rtt: 0, offset: 0, latencyMs: 0, version: 0 };
+  onChange: (metrics: Diagnostics) => void = () => {};
+  onError: (message: string) => void = () => {};
+  constructor(readonly connection: RoomConnection) {
+    this.loader = new TrackLoader(connection.session);
+    this.volume = Number.isFinite(this.volume) ? clamp(this.volume, 0, 1) : .8;
+    this.audio.preload = 'auto'; this.audio.preservesPitch = true;
+    this.audio.setAttribute('playsinline', ''); this.updateVolume();
+    this.audio.addEventListener('error', this.audioError);
+    this.audio.addEventListener('waiting', this.buffering);
+    this.audio.addEventListener('playing', this.playing);
+    this.controlTimer = setInterval(() => this.control(), 100);
+    document.addEventListener('visibilitychange', this.visibility);
+    window.addEventListener('pageshow', this.pageShow);
+    window.addEventListener('online', this.pageShow);
+    connection.onClock = () => {
+      if (connection.clock.ready && this.waitingForClock && this.room) {
+        this.waitingForClock = false; void this.apply(this.room, true);
+      }
+    };
+    this.installMediaSession();
+  }
+  private audioError = () => {
+    if (!this.disposed) { this.setState('waiting'); this.onError('Your browser could not play this audio format. Try MP3, AAC/M4A or WAV.'); }
+  };
+  private buffering = () => { if (this.enabled) this.setState('loading'); };
+  private playing = () => { this.metrics.ready = true; };
+  private visibility = () => {
+    if (document.hidden) { this.audio.playbackRate = 1; this.controller.reset(); }
+    else { this.lastControl = performance.now(); this.recover(); }
+  };
+  private pageShow = () => { this.recover(); };
+  private recover(): void {
+    if (this.audio.paused && this.room?.timeline.status === 'playing') this.signature = '';
+    if (this.context?.state === 'suspended') void this.context.resume().catch(() => {});
+    this.connection.recover(true);
+  }
+  private setState(state: SyncState): void { this.metrics.state = state; }
+  private stopImmediately(): void {
+    this.operation++; this.abort?.abort(); this.cancelSchedule();
+    if (this.fadeTimer) clearTimeout(this.fadeTimer);
+    this.fadeTimer = null; this.finishFade?.(); this.finishFade = null;
+    this.waitingForClock = false;
+    this.audio.pause(); this.audio.playbackRate = 1;
+    this.controller.reset(); this.metrics.driftMs = null; this.metrics.rate = 1;
+    this.setState('waiting');
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+  }
+  pause(): void {
+    if (!this.connection.connected) { this.connection.action('pause'); return; }
+    this.stopImmediately(); this.signature = '';
+    this.connection.action('pause');
+  }
+  setConnected(connected: boolean): void {
+    if (!connected) { this.setState('reconnecting'); this.audio.playbackRate = 1; this.controller.reset(); }
+    else if (this.audio.paused && this.room?.timeline.status === 'playing') this.signature = '';
+  }
+  private updateVolume(): void {
+    this.audio.muted = this.volume === 0;
+    if (this.gain) { this.audio.volume = this.volume; this.gain.gain.value = this.fadeLevel; }
+    else this.audio.volume = this.volume * this.fadeLevel;
+  }
+  setVolume(volume: number): void {
+    this.volume = clamp(volume, 0, 1); this.updateVolume(); writePreference('letitsync-volume', String(this.volume));
+  }
+  setLatency(latencyMs: number): void {
+    this.latencyMs = clamp(latencyMs, 0, 2000); this.metrics.latencyMs = this.latencyMs;
+    this.controller.reset(); this.audio.playbackRate = 1;
+    this.connection.device(this.enabled, this.latencyMs);
+  }
+  // Called directly from a tap: keep one native media element for mobile background playback.
+  async unlock(): Promise<void> {
+    if (this.enabled) return;
+    if (!this.audio.src) {
+      const wav = new ArrayBuffer(44 + 1600); const view = new DataView(wav);
+      const text = (at: number, value: string) => { for (let i = 0; i < value.length; i++) view.setUint8(at + i, value.charCodeAt(i)); };
+      text(0, 'RIFF'); view.setUint32(4, 1636, true); text(8, 'WAVE'); text(12, 'fmt ');
+      view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+      view.setUint32(24, 8000, true); view.setUint32(28, 16000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+      text(36, 'data'); view.setUint32(40, 1600, true);
+      this.silentUrl = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' })); this.audio.src = this.silentUrl;
+    }
+    this.audio.muted = true;
+    const play = this.audio.play();
+    // A gain graph gives desktop fades precise audio-clock ramps. Native phone audio avoids background graph suspension.
+    if (!/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) && !(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+      try {
+        if (!this.context) {
+          this.context = new AudioContext({ latencyHint: 'playback' });
+          this.gain = this.context.createGain();
+          this.context.createMediaElementSource(this.audio).connect(this.gain); this.gain.connect(this.context.destination);
+        }
+        void this.context.resume().catch(() => {});
+      } catch { /* Native audio is still available. */ }
+    }
+    try { await play; }
+    catch { this.audio.muted = false; this.setState('enable audio'); throw new Error('Tap Enable audio to allow music playback on this device.'); }
+    this.audio.pause(); this.audio.muted = false; this.enabled = true; this.updateVolume();
+    this.connection.device(true, this.latencyMs);
+    if (this.room) await this.apply(this.room, true);
+  }
+  private cancelSchedule(): void { if (this.scheduled) clearTimeout(this.scheduled); this.scheduled = null; }
+  private schedule(serverTime: number, action: () => void): void {
+    this.cancelSchedule();
+    const tick = () => {
+      if (!this.connection.clock.ready) { this.scheduled = setTimeout(tick, 50); return; }
+      const remaining = this.connection.clock.localTime(serverTime) - performance.now();
+      if (remaining <= 1) { this.scheduled = null; action(); }
+      else this.scheduled = setTimeout(tick, remaining > 50 ? remaining - 25 : Math.min(remaining, 5));
+    };
+    tick();
+  }
+  private waitPlayable(signal: AbortSignal): Promise<void> {
+    if (this.audio.readyState >= 3 && !this.audio.seeking) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => finish(new Error('Audio preparation timed out. Try another format or reconnect.')), 20_000);
+      const canplay = () => { if (this.audio.readyState >= 3 && !this.audio.seeking) finish(); };
+      const failed = () => finish(new Error('This audio format is not supported by your browser.'));
+      const aborted = () => finish(new DOMException('Cancelled', 'AbortError'));
+      const finish = (err?: Error) => {
+        clearTimeout(timer); this.audio.removeEventListener('canplay', canplay); this.audio.removeEventListener('error', failed);
+        this.audio.removeEventListener('seeked', canplay);
+        signal.removeEventListener('abort', aborted); err ? reject(err) : resolve();
+      };
+      this.audio.addEventListener('canplay', canplay); this.audio.addEventListener('error', failed);
+      this.audio.addEventListener('seeked', canplay);
+      signal.addEventListener('abort', aborted, { once: true });
+      if (signal.aborted) aborted();
+    });
+  }
+  private metadata(track: Track): void {
+    if (!('mediaSession' in navigator)) return;
+    const metadata = { title: track.title, artist: track.artist, album: track.album || 'LetItSync' };
+    navigator.mediaSession.metadata = new MediaMetadata({ ...metadata, artwork: [{ src: `${location.origin}/icon.svg`, sizes: '512x512', type: 'image/svg+xml' }] });
+    this.artworkRelease?.(); this.artworkRelease = null;
+    if (track.artwork) {
+    try {
+    const image = acquireArtwork(track.artwork, this.connection.session); this.artworkRelease = image.release;
+    void image.url.then(url => {
+      if (!this.disposed && this.loader.currentId === track.id) navigator.mediaSession.metadata = new MediaMetadata({ ...metadata, artwork: [{ src: url }] });
+    }).catch(() => {});
+    } catch { /* Invalid or unavailable artwork never blocks playback. */ }
+    }
+  }
+  private preloadNext(room: RoomSnapshot): void {
+    const next = room.tracks.find(track => track.id === room.nextTrackId);
+    if (this.enabled && this.metrics.ready && this.loader.currentId === room.timeline.trackId && next && next.id !== room.timeline.trackId && next.id !== this.preloadedId) {
+      this.preloadedId = next.id;
+      void this.loader.preload(next).catch(() => { if (this.preloadedId === next.id) this.preloadedId = null; });
+    }
+  }
+  async apply(room: RoomSnapshot, force = false): Promise<void> {
+    this.room = room;
+    const t = room.timeline;
+    this.metrics.version = t.version;
+    if (t.status === 'playing' || t.status === 'preparing') this.preloadNext(room);
+    const key = `${t.version}:${t.status}:${t.anchorTime}:${t.pauseAt}`;
+    if (key === this.signature && !force) return;
+    if (t.status === 'paused' || t.status === 'idle') {
+      this.stopImmediately(); this.signature = key;
+      this.metrics.position = t.position;
+      return;
+    }
+    if (!this.connection.clock.ready) { this.waitingForClock = true; this.setState('waiting'); return; }
+    if (t.status === 'playing' && t.pauseAt !== null && this.loader.currentId === t.trackId && !this.audio.paused) {
+      this.signature = key;
+      this.schedule(pipelineStart(t.pauseAt, this.latencyMs), () => { this.audio.pause(); this.audio.playbackRate = 1; this.setState('waiting'); });
+      return;
+    }
+    if (force && key === this.signature && t.status === 'playing' && !this.audio.paused) return;
+    this.signature = key; const operation = ++this.operation;
+    this.cancelSchedule(); this.abort?.abort(); this.abort = new AbortController();
+    const track = room.tracks.find(track => track.id === t.trackId);
+    if (!track) { this.audio.pause(); this.metrics.ready = false; this.setState('waiting'); return; }
+    if (!this.enabled) { this.setState('enable audio'); return; }
+    try {
+      if (this.loader.currentId !== track.id || this.audio.readyState < 3) {
+        this.setState('loading'); this.metrics.ready = false;
+        await this.fade(0, 35);
+        if (operation !== this.operation || this.disposed) return;
+        this.audio.pause();
+        const url = await this.loader.load(track);
+        if (operation !== this.operation || this.disposed) return;
+        this.loader.currentId = track.id; this.audio.src = url; this.audio.load();
+        await this.waitPlayable(this.abort.signal);
+        if (operation !== this.operation || this.disposed) return;
+        this.metadata(track);
+      }
+      this.metrics.ready = true;
+      if (t.status === 'preparing') {
+        await this.fade(0, 35);
+        if (operation !== this.operation) return;
+        this.audio.pause(); this.audio.playbackRate = 1; this.audio.currentTime = t.position;
+        await this.waitPlayable(this.abort.signal);
+        if (operation !== this.operation || this.disposed) return;
+        this.controller.reset(); this.setState('waiting');
+        this.connection.send({ type: 'ready', version: t.version, trackId: track.id, rttMs: this.connection.clock.rtt });
+      } else {
+        // A readiness commit or shared seek gets one pipeline target; late joiners catch up from the authoritative clock.
+        await this.fade(0, 35);
+        if (operation !== this.operation) return;
+        this.audio.pause(); this.audio.playbackRate = 1; this.controller.reset();
+        this.setState('starting');
+        const pipelineTime = pipelineStart(t.anchorTime, this.latencyMs);
+        const localPosition = clamp(t.position + Math.max(0, this.connection.clock.now() - pipelineTime) / 1000,
+          0, Math.max(0, track.duration - .01));
+        // Seek and finish buffering before the deadline. Ready devices must only play at T.
+        if (Math.abs(this.audio.currentTime - localPosition) > .001) {
+          this.audio.currentTime = localPosition;
+          await this.waitPlayable(this.abort.signal);
+          if (operation !== this.operation || this.disposed) return;
+        }
+        this.schedule(pipelineTime, () => {
+          if (operation !== this.operation || this.disposed) return;
+          this.fadeLevel = 1; this.updateVolume();
+          void this.audio.play().then(() => {
+            if (operation !== this.operation) return;
+            this.setState('starting');
+            if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+            if (t.pauseAt !== null) this.schedule(pipelineStart(t.pauseAt, this.latencyMs), () => this.audio.pause());
+          }).catch(() => {
+            if (operation !== this.operation || this.disposed) return;
+            this.enabled = false; this.connection.device(false, this.latencyMs); this.setState('enable audio');
+            this.onError('Tap Enable audio to resume on this device.');
+          });
+        });
+      }
+      this.preloadNext(room);
+    } catch (e) {
+      if (operation !== this.operation || this.disposed || (e as Error).name === 'AbortError') return;
+      this.signature = ''; this.setState('waiting'); this.onError((e as Error).message);
+    }
+  }
+  private fade(target: number, milliseconds: number): Promise<void> {
+    if (this.fadeTimer) clearTimeout(this.fadeTimer);
+    this.finishFade?.(); this.finishFade = null;
+    const from = this.fadeLevel; const started = performance.now();
+    if (this.gain && this.context?.state === 'running') {
+      this.gain.gain.cancelScheduledValues(this.context.currentTime);
+      this.gain.gain.setValueAtTime(from, this.context.currentTime);
+      this.gain.gain.linearRampToValueAtTime(target, this.context.currentTime + milliseconds / 1000);
+    }
+    return new Promise(resolve => {
+      this.finishFade = resolve;
+      const tick = () => {
+        const fraction = Math.min(1, (performance.now() - started) / milliseconds);
+        this.fadeLevel = from + (target - from) * fraction;
+        if (!this.gain) this.audio.volume = this.volume * this.fadeLevel;
+        if (fraction < 1) this.fadeTimer = setTimeout(tick, 8);
+        else { this.fadeTimer = null; this.finishFade = null; resolve(); }
+      };
+      tick();
+    });
+  }
+  private control(): void {
+    const at = performance.now(); const elapsed = (at - this.lastControl) / 1000; this.lastControl = at;
+    const t = this.room?.timeline;
+    this.metrics.rtt = this.connection.clock.rtt; this.metrics.offset = this.connection.clock.offset;
+    this.metrics.rate = this.audio.playbackRate;
+    if (t) {
+      const duration = this.room?.tracks.find(track => track.id === t.trackId)?.duration;
+      const expected = roomPosition(t, this.connection.clock.now(), duration);
+      this.metrics.position = expected;
+      if (this.enabled && this.connection.connected && this.connection.clock.ready && t.status === 'playing' && t.pauseAt === null &&
+          !this.audio.paused && !this.audio.seeking && this.audio.readyState >= 3 && this.connection.clock.now() > t.anchorTime + 100 && !document.hidden) {
+        const drift = audiblePosition(this.audio.currentTime, this.latencyMs, this.audio.playbackRate) - expected;
+        const result = this.controller.step(drift, elapsed, at);
+        this.metrics.driftMs = drift * 1000;
+        this.audio.playbackRate = result.rate; this.setState(result.state);
+        this.metrics.rate = result.rate;
+      }
+      if ('mediaSession' in navigator && duration && Number.isFinite(duration) && at - this.lastReport > 2000) {
+        try { navigator.mediaSession.setPositionState({ duration, playbackRate: this.audio.playbackRate, position: clamp(expected, 0, duration) }); } catch { /* Unsupported on some mobile browsers. */ }
+      }
+    }
+    if (at - this.lastReport > 2000) {
+      this.lastReport = at; this.connection.send({ type: 'report', driftMs: this.metrics.driftMs, state: this.metrics.state, ready: this.metrics.ready });
+    }
+    this.onChange({ ...this.metrics });
+  }
+  private installMediaSession(): void {
+    if (!('mediaSession' in navigator)) return;
+    const handlers: Partial<Record<MediaSessionAction, MediaSessionActionHandler>> = {
+      play: () => { void this.unlock().then(() => this.connection.action('play')).catch(e => this.onError(e.message)); },
+      pause: () => this.pause(),
+      nexttrack: () => this.connection.action('next'), previoustrack: () => this.connection.action('previous'),
+      seekto: details => { if (details.seekTime !== undefined) this.connection.action('seek', { position: details.seekTime }); },
+      seekforward: details => this.connection.action('seek', { position: this.metrics.position + (details.seekOffset ?? 10) }),
+      seekbackward: details => this.connection.action('seek', { position: Math.max(0, this.metrics.position - (details.seekOffset ?? 10)) })
+    };
+    for (const [action, handler] of Object.entries(handlers)) try { navigator.mediaSession.setActionHandler(action as MediaSessionAction, handler!); } catch { /* Feature detected per action. */ }
+  }
+  dispose(): void {
+    this.artworkRelease?.(); this.artworkRelease = null;
+    this.disposed = true; this.operation++; this.abort?.abort(); this.cancelSchedule();
+    if (this.fadeTimer) clearTimeout(this.fadeTimer); this.finishFade?.(); clearInterval(this.controlTimer);
+    document.removeEventListener('visibilitychange', this.visibility); window.removeEventListener('pageshow', this.pageShow); window.removeEventListener('online', this.pageShow);
+    this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load();
+    this.audio.removeEventListener('error', this.audioError); this.loader.dispose(); void this.context?.close();
+    if (this.silentUrl) URL.revokeObjectURL(this.silentUrl);
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none';
+      for (const action of ['play','pause','nexttrack','previoustrack','seekto','seekforward','seekbackward']) try { navigator.mediaSession.setActionHandler(action as MediaSessionAction, null); } catch { /* Unsupported. */ }
+    }
+  }
+}

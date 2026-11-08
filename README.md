@@ -1,107 +1,99 @@
 # LetItSync
 
-Listen to music with friends on different phones and computers, in sync.
+Different devices. One shared soundtrack.
 
-- **Rooms** with 5-character codes (random or custom). Your name is remembered on each device.
-- **Library** (one per room, kept permanently): upload songs, search them, then choose *Play now*, *Play next*, *Add to queue* / *Remove from queue* or *Delete song*. New uploads are added to the queue automatically.
-- **Queue**: up next plus recently played. Drag the ≡ handle to reorder, shuffle, or drag played songs back in. The ✕ takes a song out of the queue but keeps it in the Library.
-- **Tune**: live sync meter, a manual offset slider (±500 ms), and auto-tune after every song.
-- **Mini player** on every tab. Tap it to open the full-screen player, which has big album art, a background tinted from the cover, a seek bar and volume. Play, pause, next, previous, seek and queue changes reach every device in the room right away.
-- **Volume** slider above the tabs. It's per device and isn't shared with the room.
-- **Light and dark mode**: follows your system setting, or switch it with the sun/moon button.
-- **Status button** (top right) shows who is in the room and who is actually listening.
-- Can be installed as an app: *Add to Home Screen* on a phone, or *Install app* in Chrome or Edge on a PC.
+React/Vite music rooms with an Express/WebSocket authority, manual output compensation, readiness barriers and smooth playback-rate correction. Version 1.7.4 adds automatic bulk uploads in batches bounded by bytes and file count, preserving the existing UI, synchronization and 1.7.3 security hardening.
 
-## Run it
+## Local development
 
-You need [Node.js](https://nodejs.org) 22 or newer.
+Use Node 22.13+ (tested on 22.23.3; Node 24 also supported). Create a local `.env`:
 
-```bash
-npm install
+```dotenv
+NODE_ENV=development
+STORAGE_BACKEND=local
+DATA_DIR=./data
+APP_ORIGIN=http://localhost:3000
+PORT=3000
+```
+
+Run `npm ci --include=dev`, then `npm run dev` and open `http://localhost:3000`. For a compiled run, use `npm run build` then `npm start`. A LAN address must match `APP_ORIGIN` when other devices connect. Never commit `.env`.
+
+## Voroa production deployment
+
+Create a **Web Service**, use Node 22 and one instance, and set:
+
+| Setting | Value |
+| --- | --- |
+| Build | `npm run build` |
+| Start | `npm start` |
+| Health check | `/healthz` |
+| Port | Provider `PORT`; fallback 3000 |
+| Working directory | Project root containing `package.json` |
+
+Voroa installs dependencies before running the build command. Do not repeat `npm ci` in that command: it conflicts with Voroa's dependency cache. Locally, or on hosts without automatic installation, install with `npm ci --include=dev` before `npm run build`.
+
+See Voroa's [Node deployment](https://getvoroa.com/docs/deploy-nodejs/), [environment](https://getvoroa.com/docs/environment-variables/), [WebSocket](https://getvoroa.com/docs/websockets/) and optional [Docker](https://getvoroa.com/docs/docker/) documentation. The server binds `0.0.0.0`; set the final public domain before setting `APP_ORIGIN`. The included Dockerfile runs as a non-root user.
+
+Run [`supabase/schema.sql`](supabase/schema.sql) in Supabase SQL Editor first. It creates `letitsync_rooms` and a **private** `letitsync-audio` bucket, with no browser database/storage access. Set these **server** environment variables:
+
+```dotenv
+NODE_ENV=production
+APP_ORIGIN=https://YOUR_PUBLIC_DOMAIN
+STORAGE_BACKEND=supabase
+DATA_DIR=/tmp/letitsync
+SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=YOUR_NEW_SERVER_SECRET
+SUPABASE_BUCKET=letitsync-audio
+MAX_UPLOAD_MB=25
+MAX_ROOM_MB=200
+MAX_LIBRARY_MB=800
+```
+
+Use a fresh Supabase `sb_secret_` key. The historical variable name also accepts a legacy `service_role` JWT; anon/publishable keys are rejected. Replace server keys previously exposed in chat/screenshots and revoke old credentials after switching dependent services. Never put a secret in a `VITE_` variable; the build rejects secret-like VITE names.
+
+`DATA_DIR` must be writable and is only staging in Supabase mode; if omitted, `TMP_DIR` or the OS temp directory supplies staging. `APP_ORIGIN` has a compatible `PUBLIC_URL` alias, but both cannot differ. Authenticated audio/artwork requests receive signed downloads with a 300-second token lifetime. New audio/artwork objects explicitly use `Cache-Control: private, no-store, max-age=0`. Missing origin/credentials/schema, unsupported settings or a public bucket fail startup. `/healthz` reports process liveness; `/readyz` reports persistence readiness (503 during storage outages/shutdown) without any external request per probe.
+
+`.env.example` lists optional limits: 2 uploads globally/1 per room/1 per IP, 200 MiB per batch, 1,000 rooms, 300 WebSockets, 5,000 combined audio/artwork/pending objects, 10,000 saved participants, 7-day sessions. The upload deadline defaults to 300 seconds and is configurable from 60–900 via `UPLOAD_TIMEOUT_SECONDS`; small JSON requests have a separate 10-second deadline. Keep limits within host/provider capacity. `MAX_UPLOAD_MB` is an integer, at most 50 in Supabase mode. The SQL bucket defaults to 25 MiB; adjust it if changing the app limit.
+
+Select the entire music collection once: the browser sends sequential requests of at most 20 files and about 32 MiB, with one progress indicator. Oversized requests are split automatically, rate limits are respected, and leaving the room cancels queued uploads. Connection/server failures are not replayed automatically because the songs may already have been saved. Rejected files and partial success are reported.
+
+Bulk selections still respect storage quotas. `MAX_ROOM_MB=200` holds at most 200 MiB of audio and artwork in that room regardless of batch size. For a larger 90-song library, set `MAX_ROOM_MB=700` in the host's runtime environment if the collection fits that size, while retaining `MAX_UPLOAD_MB=25` and `MAX_LIBRARY_MB=800`. The 800 MiB limit covers all rooms, artwork and pending deletions; do not raise it without checking provider capacity. The app allows at most 500 tracks per room.
+
+Leave `TRUST_PROXY` empty unless the proxy's source IPs/CIDRs and forwarding-header behavior are verified. Only explicit addresses/ranges are accepted; never `true`, hop counts or universal ranges. Otherwise forwarded IPs are ignored and clients behind one proxy share the rate budget. [Express explains this trust boundary](https://expressjs.com/en/guide/behind-proxies/). Do not invent provider ranges.
+
+Set `VITE_BUILD_COMMIT` to the deployed SHA if the provider lacks `GITHUB_SHA`/`RENDER_GIT_COMMIT`. The corner shows version and commit, or `local` without project Git metadata. Render can use the same commands/environment or `render.yaml`. Keep one instance. Local mode needs a persistent disk; Supabase needs no persistent staging disk. `docker compose up --build -d` starts a local development service with a named volume.
+
+## Existing installation migration
+
+Back up room rows and matching audio together. SQL safely renames the earlier room table if the new one is absent. It makes the earlier bucket private but **does not copy/move objects**. Set `SUPABASE_BUCKET` to your existing private bucket to keep old tracks; a new `letitsync-audio` bucket starts empty. Verify its MIME/file limits. If both old/new tables exist, reconcile them deliberately; the script does not merge conflicting rooms.
+
+Local mode imports the earlier SQLite database when the new database is empty, keeps the old file and uses the existing audio folder. Production local storage requires `LOCAL_STORAGE_PERSISTENT=true` and an absolute `DATA_DIR` on a persistent mounted volume; the app cannot verify the host actually retains that volume. Ephemeral hosting should use Supabase. Browser keys migrate valid compensation/theme/volume/name/recent/session values; malformed settings fall back safely. Old shell caches are replaced. Existing credentials receive bounded expiry on first migration.
+
+## Playback and library
+
+Any invited participant can upload, control playback, move songs between queue/Played and delete library items. Single deletion and double-confirmed delete-all retain the existing UI. Bulk deletion also checks the exact confirmed track IDs and rejects a changed library.
+
+Played tracks stay in the library and are excluded from the current queue. Single/all enqueue works without restarting current audio. The supplied ZIP's automatic loop is retained: a completed queue refills from played tracks. Previous/manual selection can replay a song. Requeues/shuffle/history persist; restart restores paused playback. Up to 30 connected devices, 500 tracks/room, 20 files/upload. MP3/AAC/M4A/WAV are generally portable; other decoders depend on the browser.
+
+Output presets remain 0/100/280/400/500/600/700/900 ms and custom 0–2,000 ms. These are estimates, not hardware measurements. Devices feed at the shared audible timestamp minus their output delay. Clock filtering, readiness, future starts/pauses, compensation, drift-rate correction, preload and reconnect behavior are preserved. Actual acoustic alignment requires correct compensation for each route. Browser/OS suspension can delay synchronization; automated simulations cannot establish physical Bluetooth alignment.
+
+## Security and checks
+
+Room codes are invitation credentials: anyone learning a code can join/control the room. Prefer random codes and private links. Leaving clears the local session but does not revoke an already copied token before expiry. Signed downloads are bearer capabilities; token expiry alone does not purge a provider/CDN cache. Review existing objects' cache metadata manually before deployment; this source change does not update old objects. Supabase documents [signed URL cache behavior](https://supabase.com/docs/guides/storage/cdn/smart-cdn) and notes that [Auth signing-key rotation does not revoke Storage signed URLs](https://supabase.com/docs/guides/storage/serving/downloads). A compromised server secret bypasses application boundaries.
+
+Root SEO uses `APP_ORIGIN`, canonical/OG/Twitter/JSON-LD, robots, sitemap, manifest and social card. Query/invite pages, APIs and media are noindex/noarchive; private responses are no-store. Robots is discovery guidance, not access control.
+
+```sh
+npm ci
+npm audit
+npm run typecheck
+npm test
+npm run build
 npm start
 ```
 
-Then open http://localhost:3000. On Windows you can also double-click `start.bat`.
+See [adversarial security follow-up](docs/security-follow-up.md), [third and final review](docs/third-final-review.md), [previous hardening report](docs/production-hardening.md) and [architecture](docs/architecture.md). No GitHub upload is performed without the owner's approval.
 
-## Put it online for free (Render + Supabase)
+`.npmrc` includes build dependencies so plain `npm ci` also works when the host sets `NODE_ENV=production`. After compilation, a native runtime-only installation can use `npm ci --omit=dev --include=prod` followed by `npm start`; the Docker runtime stage already installs production dependencies only. No compiler/Vite is used by the production server. Production client/server source maps are disabled; clean builds remove obsolete map files. Vite automatically exposes no environment variables in this app (`envPrefix: []`); commit metadata is explicitly validated and embedded.
 
-This gives you one permanent `https://…onrender.com` link that works on every phone, anywhere, with your laptop off.
-
-- **Render** (free) runs the app.
-- **Supabase** (free) keeps your songs and rooms permanently. Render's free disk is wiped every time the server restarts, so songs can't live there. The app keeps a fast local copy on Render while it's awake.
-
-### 1. Supabase: somewhere to keep the songs
-1. Sign up at [supabase.com](https://supabase.com) and create a **New project** (any name and region; pick the region closest to you). Save the database password anywhere; the app doesn't use it.
-2. When the project is ready, open **Project Settings → API**:
-   - copy the **Project URL** (looks like `https://abcdefgh.supabase.co`)
-   - copy the **secret** key (`sb_secret_…`), or on older projects the **service_role** key.
-     Keep this key private: it can read and write everything in the project.
-
-You don't need to create anything else. The app makes its storage bucket by itself on first start.
-
-### 2. GitHub: where Render gets the code
-1. Create a new **private** repository on [github.com/new](https://github.com/new) (for example `letitsync`) with no README.
-2. Push this folder to it:
-   ```bash
-   git remote add origin https://github.com/YOUR-NAME/letitsync.git
-   ```
-   ```bash
-   git push -u origin main
-   ```
-
-### 3. Render: run the app
-1. Sign up at [render.com](https://render.com) with your GitHub account.
-2. Click **New → Blueprint**, pick your `letitsync` repo, and Render reads `render.yaml`.
-3. It asks for two values. Paste them from Supabase:
-   - `SUPABASE_URL`: the Project URL
-   - `SUPABASE_SERVICE_KEY`: the secret key
-4. Click **Apply**. After a few minutes you get a link like `https://letitsync-xxxx.onrender.com`.
-
-Open that link on every phone, then **Add to Home Screen** (iPhone: Share → Add to Home Screen; Android: ⋮ → Install app) so it opens like a normal app.
-
-### Things to know about the free plans
-- **Waking up:** if nobody has used it for 15 minutes, Render puts it to sleep. The first person to open it waits about a minute. Once you're all in a room, the phones keep it awake.
-- **Space:** Supabase free gives 1 GB, roughly 150–250 songs. Songs must be under 50 MB each.
-- **Updates:** to change the app later, commit and `git push`; Render redeploys by itself.
-
-## Deploy on Voroa
-
-Configure the service with Node.js 22, build command `npm ci --omit=dev && npm run build`, start command `npm start`, and health check path `/healthz`.
-
-The app serves `public/` directly. `npm run build` checks JavaScript syntax; no compiled output directory is needed. If the build log reports Node 18 despite selecting Node 22, the build runtime still needs correcting in the hosting settings. Use the included Node 22 Dockerfile if the native runtime cannot be changed.
-
-## Other ways to run it
-
-- **Same Wi-Fi only:** run `npm start` on your PC; phones on the same Wi-Fi open `http://YOUR-PC-IP:3000`.
-- **Your PC + a tunnel:** run `npm start`, then `cloudflared tunnel --url http://localhost:3000` for a temporary public https link.
-- **Any host with a persistent disk** (Railway, Fly.io, a VPS): set `DATA_DIR` to the disk. A `Dockerfile` is included.
-
-| Setting                | Default      | Meaning                                                   |
-|------------------------|--------------|-----------------------------------------------------------|
-| `PORT`                 | `3000`       | HTTP port                                                 |
-| `DATA_DIR`             | `./data`     | Where rooms and songs are saved (a cache when using Supabase) |
-| `SUPABASE_URL`         |              | Turns on Supabase storage                                 |
-| `SUPABASE_SERVICE_KEY` |              | Supabase secret (or service_role) key                     |
-| `SUPABASE_BUCKET`      | `letitsync`  | Storage bucket name (created automatically)               |
-| `MAX_FILE_MB`          | 50 / 200     | Largest song upload (50 with Supabase, 200 on local disk) |
-
-## How the sync works
-
-1. **One clock.** Every device keeps pinging the server and estimates the server's clock from the fastest round trips. The error is usually 1–5 ms.
-2. **One timeline per room.** When a song starts, the server says: "position 0:00 of this song plays at server time T." Pause, resume, seek and skip all just publish a new T.
-3. **Phase lock.** Every 100 ms each device compares where its audio really is with where it should be.
-   - Small errors are fixed by changing playback speed very slightly (at most 5%, with the pitch kept the same), so you don't hear a jump.
-   - Big errors (over 120 ms) are fixed with a seek.
-   - Each device learns its own start and seek delays, so jumps land on time.
-4. **Auto-tune after every song** re-measures the clock and re-locks playback.
-5. **Speaker delay.** Browsers that report their audio output delay get it compensated automatically. For everything else, such as Bluetooth speakers that add 100–300 ms, use the **manual tune** slider. It's saved per device.
-
-In testing, two devices stayed within about 3 ms on average of each other. The worst moments were about 10 ms at the instant a song starts, versus the roughly 20–30 ms it takes for an echo to be noticeable.
-
-## Tips
-
-- The first time you open a room on a device, **tap once**. Browsers don't allow sound until you touch the page.
-- If one phone sounds a little behind the others, open **Tune** and slide right until the echo disappears.
-- Supported formats depend on the browser. MP3 and M4A/AAC work everywhere. FLAC, WAV and OGG work in most places, but iPhones can't play some OGG/Opus files.
-- On a ride: Android keeps playing and moving to the next song with the screen off. iPhones keep playing the current song when locked, but may not start the next one until the screen is back on.
-- Mobile data: each phone streams every song itself (about 3–8 MB per song), and the next song is downloaded ahead of time so gaps in signal don't interrupt it.
+The SQL protects default and previous branded audio buckets. For another custom bucket, manually apply equivalent restrictive object policies and confirm no anonymous/authenticated policy grants access. A private bucket flag alone does not override a permissive storage policy. Configure the reverse proxy to preserve the public Host, support upgrades, overwrite/append forwarding headers correctly, and expose the backend only through that proxy before trusting its verified CIDRs. Match proxy body/time limits to the configured upload limit/deadline.

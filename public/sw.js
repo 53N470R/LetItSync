@@ -1,27 +1,12 @@
-// Caches the app shell so LetItSync opens instantly and installs as an app.
-// Music, covers, API calls and the live socket always go to the network.
-const CACHE = 'letitsync-v30';
-const SHELL = ['/', '/app.css', '/depth.css', '/app.js', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png'];
-
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
-});
-
-self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys()
-    .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-    .then(() => self.clients.claim()));
-});
-
-self.addEventListener('fetch', (e) => {
-  const req = e.request;
-  const url = new URL(req.url);
-  if (req.method !== 'GET' || url.origin !== location.origin) return;
-  const isShell = req.mode === 'navigate' || SHELL.includes(url.pathname);
-  if (!isShell) return;
-  // Network first so updates show up right away; fall back to cache when offline.
-  e.respondWith(fetch(req).then((res) => {
-    if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req.mode === 'navigate' ? '/' : req, copy)); }
-    return res;
-  }).catch(() => caches.match(req.mode === 'navigate' ? '/' : req)));
+// Network-only navigation with a public offline fallback. No private responses are cached.
+const CACHE = 'letitsync-v1.7.4';
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', event => event.waitUntil((async () => {
+  const previous = ['blast', 'loop-'].join('');
+  for (const key of await caches.keys()) if ((key.startsWith(previous) || key.startsWith('letitsync-')) && key !== CACHE) await caches.delete(key);
+  await self.clients.claim();
+})()));
+self.addEventListener('fetch', event => {
+  if (event.request.mode !== 'navigate') return;
+  event.respondWith(fetch(event.request).catch(() => new Response('<!doctype html><meta name="viewport" content="width=device-width"><title>LetItSync · Offline</title><body style="background:#101313;color:#f5f6f2;font:16px system-ui;padding:40px"><h1>You’re offline.</h1><p>Reconnect, then return to your room. Your settings are saved on this device.</p><button onclick="location.reload()" style="padding:12px 24px">Try again</button></body>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } })));
 });
