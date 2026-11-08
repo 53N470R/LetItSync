@@ -18,8 +18,8 @@ test('even large persistent drift never requests a seek or a fade', () => {
   for (let i = 1; i <= 1000; i++) {
     const result = controller.step(2, .1, i * 100);
     assert.equal(result.hard, false, 'uninterrupted playback takes precedence over jumping the track');
-    assert.ok(result.rate >= .985 && result.rate <= 1.015);
-    assert.ok(Math.abs(result.rate - previous) <= .000401, 'speed changes must be gradual');
+    assert.ok(result.rate >= .9775 && result.rate <= 1.0225);
+    assert.ok(Math.abs(result.rate - previous) <= .000901, 'speed changes must be gradual');
     previous = result.rate;
   }
 });
@@ -40,13 +40,13 @@ test('opposing device clocks remain within 10ms in a ten-minute timing simulatio
   assert.ok(largestSpread <= .010, `pairwise drift was ${largestSpread * 1000}ms`);
 });
 
-test('a 40ms start error converges below 5ms within twelve seconds without jumps', () => {
+test('a 40ms start error converges below 5ms within five seconds without jumps', () => {
   for (const initial of [-.04, .04]) {
     const controller = new DriftController(); let drift = initial; let previous = 1;
-    for (let tick = 1; tick <= 120; tick++) {
+    for (let tick = 1; tick <= 50; tick++) {
       const result = controller.step(drift, .1, tick * 100);
       assert.equal(result.hard, false);
-      assert.ok(Math.abs(result.rate - previous) <= .000401, 'retain the gentle speed ramp');
+      assert.ok(Math.abs(result.rate - previous) <= .000901, 'retain the continuous speed ramp');
       drift += (result.rate - 1) * .1;
       previous = result.rate;
     }
@@ -54,25 +54,39 @@ test('a 40ms start error converges below 5ms within twelve seconds without jumps
   }
 });
 
-test('a 130ms gap closes below 5ms within fifteen seconds with a continuous speed ramp', () => {
+test('a 130ms gap closes below 5ms within ten seconds with a continuous speed ramp', () => {
   for (const initial of [-.130, .130]) {
     const controller = new DriftController(); let drift = initial, previous = 1;
-    for (let tick = 1; tick <= 150; tick++) {
+    for (let tick = 1; tick <= 100; tick++) {
       const result = controller.step(drift, .1, tick * 100);
       assert.equal(result.hard, false);
-      assert.ok(result.rate >= .985 && result.rate <= 1.015);
-      assert.ok(Math.abs(result.rate - previous) <= .000401, 'speed must stay continuous');
+      assert.ok(result.rate >= .9775 && result.rate <= 1.0225);
+      assert.ok(Math.abs(result.rate - previous) <= .000901, 'speed must stay continuous');
       drift += (result.rate - 1) * .1; previous = result.rate;
     }
     assert.ok(Math.abs(drift) < .005, `remaining gap: ${(drift * 1000).toFixed(2)}ms`);
     assert.ok(Math.abs(controller.rate - 1) <= .005, 'return to the gentle correction range near alignment');
     let overshoot = 0;
-    for (let tick = 151; tick <= 300; tick++) {
+    for (let tick = 101; tick <= 300; tick++) {
       const result = controller.step(drift, .1, tick * 100);
       drift += (result.rate - 1) * .1;
       overshoot = Math.max(overshoot, initial > 0 ? -drift : drift);
     }
     assert.ok(overshoot < .002, 'braking must avoid a correction that swings past alignment');
+  }
+});
+
+test('a 500ms gap recovers 1.5 times faster within the continuous rate bound', () => {
+  for (const initial of [-.5, .5]) {
+    const controller = new DriftController(); let drift = initial, previous = 1;
+    for (let tick = 1; tick <= 265; tick++) {
+      const result = controller.step(drift, .1, tick * 100);
+      assert.equal(result.hard, false);
+      assert.ok(result.rate >= .9775 && result.rate <= 1.0225);
+      assert.ok(Math.abs(result.rate - previous) <= .000901);
+      drift += (result.rate - 1) * .1; previous = result.rate;
+    }
+    assert.ok(Math.abs(drift) < .005, `remaining gap: ${drift * 1000}ms`);
   }
 });
 

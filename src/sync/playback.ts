@@ -29,6 +29,7 @@ export class PlaybackEngine {
   private operation = 0;
   private abort: AbortController | null = null;
   private scheduled: ReturnType<typeof setTimeout> | null = null;
+  private pendingStart: { at: number; action: () => void } | null = null;
   private fadeTimer: ReturnType<typeof setTimeout> | null = null;
   private finishFade: (() => void) | null = null;
   private preloadedId: string | null = null;
@@ -58,6 +59,8 @@ export class PlaybackEngine {
     this.audio.addEventListener('error', this.audioError);
     this.audio.addEventListener('waiting', this.buffering);
     this.audio.addEventListener('playing', this.playing);
+    this.audio.addEventListener('timeupdate', this.timeUpdate);
+    this.audio.addEventListener('ended', this.ended);
     this.controlTimer = setInterval(() => this.control(), 100);
     document.addEventListener('visibilitychange', this.visibility);
     window.addEventListener('pageshow', this.pageShow);
@@ -74,8 +77,18 @@ export class PlaybackEngine {
   private audioError = () => {
     if (!this.disposed) { this.setState('waiting'); this.onError('Your browser could not play this audio format. Try MP3, AAC/M4A or WAV.'); }
   };
-  private buffering = () => { if (this.enabled) this.setState('loading'); };
-  private playing = () => { this.metrics.ready = true; };
+  private buffering = () => { if (this.enabled) { this.metrics.ready = false; this.metrics.driftMs = null; this.setState('loading'); } };
+  private playing = () => { this.metrics.ready = this.loader.currentId !== null && this.loader.currentId === this.room?.timeline.trackId; };
+  private timeUpdate = () => { this.control(); };
+  private ended = () => {
+    if (this.disposed) return;
+    // Ask the authority for its next state; clients must not independently skip the room queue.
+    if (this.enabled && this.room?.timeline.status === 'playing') {
+      this.metrics.ready = false; this.metrics.driftMs = null; this.setState('loading');
+      this.connection.recover();
+    }
+    this.control();
+  };
   private visibility = () => {
     if (document.hidden) {
       // Finish an in-flight fade before Chrome can suspend its chained timers.
@@ -194,14 +207,23 @@ export class PlaybackEngine {
     this.connection.device(true, this.latencyMs);
     if (this.room) await this.apply(this.room, true);
   }
-  private cancelSchedule(): void { if (this.scheduled) clearTimeout(this.scheduled); this.scheduled = null; }
+  private cancelSchedule(): void {
+    if (this.scheduled) clearTimeout(this.scheduled);
+    this.scheduled = null; this.pendingStart = null;
+  }
+  private runScheduled(): boolean {
+    const pending = this.pendingStart;
+    if (!pending || this.disposed || !this.connection.clock.ready || this.connection.clock.localTime(pending.at) - performance.now() > 1) return false;
+    this.cancelSchedule(); pending.action(); return true;
+  }
   private schedule(serverTime: number, action: () => void): void {
     this.cancelSchedule();
+    const pending = { at: serverTime, action }; this.pendingStart = pending;
     const tick = () => {
+      if (this.pendingStart !== pending || this.runScheduled()) return;
       if (!this.connection.clock.ready) { this.scheduled = setTimeout(tick, 50); return; }
       const remaining = this.connection.clock.localTime(serverTime) - performance.now();
-      if (remaining <= 1) { this.scheduled = null; action(); }
-      else this.scheduled = setTimeout(tick, remaining > 50 ? remaining - 25 : Math.min(remaining, 5));
+      this.scheduled = setTimeout(tick, remaining > 50 ? remaining - 25 : Math.min(remaining, 5));
     };
     tick();
   }
@@ -264,6 +286,7 @@ export class PlaybackEngine {
     }
     if (force && key === this.signature && t.status === 'playing' && !this.audio.paused) return;
     this.signature = key; const operation = ++this.operation;
+    this.metrics.driftMs = null;
     this.cancelSchedule(); this.abort?.abort(); this.abort = new AbortController();
     const track = room.tracks.find(track => track.id === t.trackId);
     if (!track) { this.audio.pause(); this.metrics.ready = false; this.setState('waiting'); return; }
@@ -369,6 +392,7 @@ export class PlaybackEngine {
     });
   }
   private control(): void {
+    this.runScheduled();
     const at = performance.now();
     // Fresh network samples also drive correction when mobile intervals are delayed.
     if (this.disposed || at - this.lastControl < 90) return;
@@ -380,9 +404,14 @@ export class PlaybackEngine {
     if (t) {
       const duration = this.room?.tracks.find(track => track.id === t.trackId)?.duration;
       const expected = roomPosition(t, this.connection.clock.now(), duration);
-      this.metrics.position = expected;
+      const sourceMatches = this.loader.currentId === t.trackId;
+      this.metrics.position = this.enabled && t.status === 'playing'
+        ? sourceMatches && (!this.audio.paused || this.audio.ended)
+          ? clamp(audiblePosition(this.audio.currentTime, this.latencyMs, this.audio.playbackRate), 0, duration ?? Infinity)
+          : t.position
+        : expected;
       if (this.enabled && this.connection.connected && this.connection.clock.ready && t.status === 'playing' && t.pauseAt === null &&
-          !this.audio.paused && !this.audio.seeking && this.audio.readyState >= 3 && this.connection.clock.now() > t.anchorTime + 100) {
+          sourceMatches && this.metrics.ready && !this.audio.paused && !this.audio.seeking && this.audio.readyState >= 3 && this.connection.clock.now() > t.anchorTime + 100) {
         const drift = audiblePosition(this.audio.currentTime, this.latencyMs, this.audio.playbackRate) - expected;
         this.metrics.autoDelayMs = this.startDelay.sample(drift * 1000, this.audio.playbackRate, elapsed);
         const result = this.controller.step(drift, elapsed, at);
@@ -392,7 +421,7 @@ export class PlaybackEngine {
       }
       if ('mediaSession' in navigator && duration && Number.isFinite(duration) && at - this.lastMediaUpdate > 2000) {
         this.lastMediaUpdate = at;
-        try { navigator.mediaSession.setPositionState({ duration, playbackRate: this.audio.playbackRate, position: clamp(expected, 0, duration) }); } catch { /* Unsupported on some mobile browsers. */ }
+        try { navigator.mediaSession.setPositionState({ duration, playbackRate: this.audio.playbackRate, position: clamp(this.metrics.position, 0, duration) }); } catch { /* Unsupported on some mobile browsers. */ }
       }
     }
     this.connection.send({ type: 'report', driftMs: this.metrics.driftMs, state: this.metrics.state, ready: this.metrics.ready, autoDelayMs: this.startDelay.delayMs });
@@ -418,7 +447,9 @@ export class PlaybackEngine {
     document.removeEventListener('visibilitychange', this.visibility); window.removeEventListener('pageshow', this.pageShow); window.removeEventListener('online', this.pageShow);
     navigator.mediaDevices?.removeEventListener('devicechange', this.outputChanged);
     this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load();
-    this.audio.removeEventListener('error', this.audioError); this.loader.dispose(); void this.context?.close();
+    this.audio.removeEventListener('error', this.audioError); this.audio.removeEventListener('waiting', this.buffering);
+    this.audio.removeEventListener('playing', this.playing); this.audio.removeEventListener('timeupdate', this.timeUpdate);
+    this.audio.removeEventListener('ended', this.ended); this.loader.dispose(); void this.context?.close();
     if (this.latencyProbe !== this.context) void this.latencyProbe?.close();
     if (this.silentUrl) URL.revokeObjectURL(this.silentUrl);
     if ('mediaSession' in navigator) {

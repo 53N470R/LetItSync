@@ -38,10 +38,14 @@ function Eq({ playing }: { playing: boolean }) {
 function IconButton({ label, children, onClick, disabled = false, active = false, className = '' }: { label: string; children: ReactNode; onClick: () => void; disabled?: boolean; active?: boolean; className?: string }) {
   return <button type="button" title={label} aria-label={label} aria-pressed={active || undefined} disabled={disabled} onClick={onClick} className={`icon-button ${active ? 'active' : ''} ${className}`}>{children}</button>;
 }
-function Modal({ title, children, onClose, mandatory = false }: { title: string; children: ReactNode; onClose: () => void; mandatory?: boolean }) {
+function Modal({ title, children, onClose, mandatory = false, className = '' }: { title: string; children: ReactNode; onClose: () => void; mandatory?: boolean; className?: string }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => { ref.current?.showModal(); return () => ref.current?.close(); }, []);
-  return <dialog ref={ref} className="modal" aria-labelledby="dialog-title" onCancel={event => { if (mandatory) event.preventDefault(); else onClose(); }} onClick={event => { if (!mandatory && event.target === event.currentTarget) onClose(); }}>
+  useEffect(() => {
+    const dialog = ref.current, previous = document.activeElement as HTMLElement | null;
+    dialog?.showModal();
+    return () => { dialog?.close(); if (previous?.isConnected) previous.focus({ preventScroll: true }); };
+  }, []);
+  return <dialog ref={ref} className={`modal ${className}`} aria-labelledby="dialog-title" onCancel={event => { if (mandatory) event.preventDefault(); else onClose(); }} onClick={event => { if (!mandatory && event.target === event.currentTarget) onClose(); }}>
     <div className="modal-content"><header><h2 id="dialog-title">{title}</h2>{!mandatory && <IconButton label="Close dialog" onClick={onClose}><X size={20}/></IconButton>}</header>{children}</div>
   </dialog>;
 }
@@ -53,7 +57,7 @@ export function App() {
   const [metrics, setMetrics] = useState<Diagnostics | null>(null);
   const [theme, setTheme] = useState(() => read('letitsync-theme', 'dark'));
   const [toast, setToast] = useState('');
-  const [panel, setPanel] = useState<'settings' | 'people' | null>(null);
+  const [panel, setPanel] = useState<'settings' | 'player-settings' | 'people' | null>(null);
   const [view, setView] = useState<'queue' | 'library' | 'tune'>('queue');
   const [npOpen, setNpOpen] = useState(false);
   const [openSong, setOpenSong] = useState<string | null>(null);
@@ -70,6 +74,7 @@ export function App() {
   const connection = useRef<RoomConnection | null>(null);
   const engine = useRef<PlaybackEngine | null>(null);
   const uploader = useRef<HTMLInputElement>(null);
+  const player = useRef<HTMLDivElement>(null);
   const xhrs = useRef(new Set<XMLHttpRequest>());
   const uploadController = useRef<AbortController | null>(null);
   const currentSession = useRef(session);
@@ -109,6 +114,24 @@ export function App() {
     if (panel === 'people') conn?.refreshClock();
     return () => conn?.setListenerUpdates(false);
   }, [panel, session]);
+  useEffect(() => { setSeekDraft(null); }, [room?.timeline.version]);
+  useEffect(() => {
+    if (!npOpen) return;
+    const previous = document.activeElement as HTMLElement | null;
+    player.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+    return () => { if (previous?.isConnected) previous.focus({ preventScroll: true }); };
+  }, [npOpen]);
+  useEffect(() => {
+    if (!npOpen || panel) return;
+    const closePlayer = (event: KeyboardEvent) => { if (event.key === 'Escape') setNpOpen(false); };
+    window.addEventListener('keydown', closePlayer);
+    return () => window.removeEventListener('keydown', closePlayer);
+  }, [npOpen, panel]);
+  useEffect(() => {
+    const cancelSeek = () => setSeekDraft(null);
+    window.addEventListener('blur', cancelSeek); document.addEventListener('visibilitychange', cancelSeek);
+    return () => { window.removeEventListener('blur', cancelSeek); document.removeEventListener('visibilitychange', cancelSeek); };
+  }, []);
   const leave = () => {
     clearArtwork(); setSession(null); setPanel(null); setView('queue'); setNpOpen(false); write('letitsync-session', null); setRoom(null);
   };
@@ -240,7 +263,6 @@ export function App() {
   const progress = duration ? Math.min(100, position / duration * 100) : 0;
   const listeners = room?.listeners || [];
   const listening = listeners.filter(listener => listener.active).length;
-  const upNext = room?.tracks.find(track => track.id === room.nextTrackId);
   const shownQueue = queue.filter(matchesSearch);
   const roomCode = room?.code || session?.code || '';
   const listenerState = (listener: Listener) => {
@@ -263,7 +285,7 @@ export function App() {
   return <>
     <small className="build-badge" title={build.commit ? `Git commit ${build.commit}${build.modified ? ' with local changes' : ''}` : 'Local build without Git metadata'} aria-label={buildLabel}>{buildLabel}</small>
     {!session ? <Welcome onJoin={setSession} notify={setToast} theme={theme} toggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}/> : <>
-      <div className="room">
+      <div className="room" inert={npOpen}>
         <header className="room-bar">
           <IconButton label="Leave room" onClick={leave}><ArrowLeft size={20}/></IconButton>
           <button className="room-code" title="Share this room" onClick={() => void share()}><span className="label">Room</span><b>{roomCode}</b><Share2 size={14}/></button>
@@ -340,17 +362,24 @@ export function App() {
           <div className="mini-row"><Cover track={current} key={current?.id || 'none'}/><div className="mini-text"><div className="mini-title">{current?.title || 'Nothing playing'}</div><div className="mini-artist">{current ? current.artist : queue.length ? `${queue.length} ${queue.length === 1 ? 'song' : 'songs'} queued. Press play.` : room?.tracks.length ? 'Pick a song in the Library' : 'Upload songs in the Library'}</div></div><div className="mini-controls" onClick={e => e.stopPropagation()}>{transport(false)}</div></div>
         </div>
       </div>
-      <div className={`np ${npOpen ? 'open' : ''} ${playing ? 'playing' : ''}`} role="dialog" aria-label="Now playing" aria-hidden={!npOpen} style={{ '--np-color': current ? `hsl(${hueOf(current.id)} 30% 24%)` : undefined } as React.CSSProperties}>
+      <div ref={player} className={`np ${npOpen ? 'open' : ''} ${playing ? 'playing' : ''}`} role="dialog" aria-modal={npOpen || undefined} aria-label="Now playing" aria-hidden={!npOpen} inert={!npOpen} onKeyDown={event => {
+        if (event.key === 'Escape') { event.stopPropagation(); setNpOpen(false); }
+        if (event.key === 'Tab') {
+          const items = player.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)');
+          const first = items?.[0], last = items?.[items.length - 1];
+          if (event.shiftKey && event.target === first) { event.preventDefault(); last?.focus(); }
+          else if (!event.shiftKey && event.target === last) { event.preventDefault(); first?.focus(); }
+        }
+      }} style={{ '--np-color': current ? `hsl(${hueOf(current.id)} 30% 24%)` : undefined } as React.CSSProperties}>
         <div className="np-bg"/>
-        <header className="np-top"><IconButton label="Close player" onClick={() => setNpOpen(false)}><ChevronDown size={22}/></IconButton><div className="np-ctx"><span className="label">Playing in room</span><b>{roomCode}</b></div><IconButton label="Open queue" onClick={() => { setView('queue'); setNpOpen(false); }}><ListMusic size={20}/></IconButton></header>
+        <header className="np-top"><IconButton label="Close player" onClick={() => setNpOpen(false)}><ChevronDown size={26}/></IconButton><div className="np-ctx"><span className="label">Playing from room</span><b>{room?.title || roomCode}</b></div><IconButton label="Player settings" onClick={() => setPanel('player-settings')}><Ellipsis size={24}/></IconButton></header>
         <div className="np-body">
           <div className={`np-art ${current ? '' : 'logo'}`} style={{ '--h': hueOf(current?.id || 'x') } as React.CSSProperties}>{current?.artwork ? <PrivateArtwork path={current.artwork} alt=""/> : current ? current.title.trim().charAt(0).toUpperCase() : <img src="/icon.svg" alt=""/>}</div>
           <div className="np-info">
-            <div className="np-meta"><h2>{current?.title || 'Nothing playing'}</h2><p>{current ? [current.artist, current.album].filter(Boolean).join(' · ') : queue.length ? 'Press play to start the queue' : 'Add songs from the Library'}</p></div>
-            <div className="np-seek"><input className="seek-range" aria-label="Song position" type="range" min="0" max={current?.duration || 1} step="0.1" value={seekDraft ?? Math.min(current?.duration || 1, metrics?.position ?? 0)} style={{ '--p': `${progress}%` } as React.CSSProperties} disabled={!connected || !current} onChange={e => setSeekDraft(Number(e.target.value))} onPointerUp={e => { action('seek', { position: Number(e.currentTarget.value) }); setSeekDraft(null); }} onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) { action('seek', { position: Number(e.currentTarget.value) }); setSeekDraft(null); } }} onPointerCancel={() => setSeekDraft(null)}/><div className="np-times"><span>{time(position)}</span><span>{time(duration)}</span></div></div>
-            <div className="np-controls"><IconButton label="Shuffle" active={room?.shuffle} disabled={!connected || !room?.tracks.length} onClick={() => action('shuffle', { enabled: !room?.shuffle })}><Shuffle size={20}/></IconButton>{transport(true)}<IconButton label="People in this room" onClick={() => setPanel('people')}><Users size={20}/></IconButton></div>
-            <div className="volume-row np-vol">{volumeControls}</div>
-            {upNext && <div className="np-next" role="button" tabIndex={0} onClick={() => { setView('queue'); setNpOpen(false); }} onKeyDown={e => { if (e.key === 'Enter') { setView('queue'); setNpOpen(false); } }}><Cover track={upNext}/><div className="txt"><span className="label">Up next</span><div className="t">{upNext.title}</div><div className="a">{upNext.artist}</div></div></div>}
+            <div className="np-meta"><h2>{current?.title || 'Nothing playing'}</h2><p>{current ? [current.artist, current.album].filter(Boolean).join(' · ') || 'Unknown artist' : queue.length ? 'Press play to start the queue' : 'Add songs from the Library'}</p></div>
+            <div className="np-seek"><input className="seek-range" aria-label="Song position" type="range" min="0" max={current?.duration || 1} step="0.1" value={seekDraft ?? Math.min(current?.duration || 1, metrics?.position ?? 0)} style={{ '--p': `${progress}%` } as React.CSSProperties} disabled={!connected || !current} onChange={e => setSeekDraft(Number(e.target.value))} onPointerUp={e => { action('seek', { position: Number(e.currentTarget.value) }); setSeekDraft(null); }} onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) { action('seek', { position: Number(e.currentTarget.value) }); setSeekDraft(null); } }} onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)} onLostPointerCapture={() => setSeekDraft(null)} onBlur={() => setSeekDraft(null)} onPointerCancel={() => setSeekDraft(null)}/><div className="np-times"><span>{time(position)}</span><span>{time(duration)}</span></div></div>
+            <div className="np-controls"><IconButton label="Shuffle" active={room?.shuffle} disabled={!connected || !room?.tracks.length} onClick={() => action('shuffle', { enabled: !room?.shuffle })}><Shuffle size={22}/></IconButton>{transport(true)}<IconButton label="Open queue" onClick={() => { setView('queue'); setNpOpen(false); }}><ListMusic size={22}/></IconButton></div>
+            <footer className="np-footer"><button className="np-device" onClick={openSettings}><Headphones size={18} aria-hidden="true"/><span>Sound & sync</span></button><button className="np-listeners" onClick={() => setPanel('people')}><Users size={18} aria-hidden="true"/><span>{listening} listening</span></button></footer>
           </div>
         </div>
       </div>
@@ -362,6 +391,11 @@ export function App() {
       </div></>}
     </>}
     {session && panel === 'settings' && <Modal title="Output synchronization" onClose={() => setPanel(null)} mandatory={!output}>{tuneControls}</Modal>}
+    {session && panel === 'player-settings' && <Modal title="Player settings" className="player-settings" onClose={() => setPanel(null)}>
+      <section className="player-volume"><h3>Volume</h3><p>This device only</p><div className="volume-row">{volumeControls}</div></section>
+      <button className="player-setting-row" aria-pressed={room?.shuffle || false} disabled={!connected || !room?.tracks.length} onClick={() => action('shuffle', { enabled: !room?.shuffle })}><Shuffle size={22} aria-hidden="true"/><span>Shuffle<small>For everyone in the room</small></span><b>{room?.shuffle ? 'On' : 'Off'}</b></button>
+      <button className="player-setting-row" onClick={openSettings}><Headphones size={22} aria-hidden="true"/><span>Sound & sync<small>Output device and timing</small></span><ChevronRight size={20} aria-hidden="true"/></button>
+    </Modal>}
     {confirm && <div className="confirm-backdrop" onClick={event => { if (event.target === event.currentTarget) { confirm.resolve(false); setConfirm(null); } }}><div className="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"><h4 id="confirm-title">{confirm.title}</h4><p>{confirm.text}</p><div className="confirm-actions"><button className="secondary-button" autoFocus onClick={() => { confirm.resolve(false); setConfirm(null); }}>Cancel</button><button className={`secondary-button ${confirm.danger ? 'danger-button' : 'ok-button'}`} onClick={() => { confirm.resolve(true); setConfirm(null); }}>{confirm.ok}</button></div></div></div>}
     {toast && <div className="toast" role="status"><span>{toast}</span><IconButton label="Dismiss notification" onClick={() => setToast('')}><X size={17}/></IconButton></div>}
   </>;

@@ -19,8 +19,8 @@ test('real HTTP/WS server isolates rooms and handles hostile requests/uploads', 
   child.stdout.on('data', data => { logs += String(data); }); child.stderr.on('data', data => { logs += String(data); });
   const request = (path: string, options: RequestInit = {}) => fetch(url + path, options);
   const json = (body: object, token?: string): RequestInit => ({ method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
-  async function socket(session: any, origin = url): Promise<WebSocket> {
-    const ws = new WebSocket(url.replace('http', 'ws') + '/ws', { origin }); sockets.push(ws);
+  async function socket(session: any, origin = url, autoPong = true): Promise<WebSocket> {
+    const ws = new WebSocket(url.replace('http', 'ws') + '/ws', { origin, autoPong }); sockets.push(ws);
     await once(ws, 'open');
     const joined = once(ws, 'message'); ws.send(JSON.stringify({ type: 'join', code: session.code, token: session.token, latencyMs: 280, active: true }));
     assert.equal(JSON.parse(String((await joined)[0])).type, 'joined'); return ws;
@@ -124,6 +124,16 @@ test('real HTTP/WS server isolates rooms and handles hostile requests/uploads', 
     assert.equal((await automaticTiming).latencyMs, 700);
     assert.equal(stateBroadcasts, 0, '100ms output reports must not broadcast full room snapshots');
     ws.off('message', countStates);
+    const delayed = await socket(b, url, false), delayedPongs: Buffer[] = [];
+    delayed.on('ping', data => delayedPongs.push(data));
+    await new Promise(resolve => setTimeout(resolve, 2700));
+    assert.ok(delayedPongs.length > 20, 'collect a real delayed burst of issued probes');
+    for (const data of delayedPongs) delayed.pong(data);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(delayed.readyState, WebSocket.OPEN, 'legitimate delayed pongs must not disconnect a background listener');
+    const unsolicitedClosed = once(delayed, 'close');
+    for (let i = 0; i < 25; i++) delayed.pong(Buffer.alloc(0));
+    await unsolicitedClosed;
     const failure = new WebSocket(url.replace('http', 'ws') + '/ws', { origin: 'https://evil.example' }); sockets.push(failure);
     failure.on('error', () => {}); await new Promise(resolve => failure.once('close', resolve));
     ws.send('null');

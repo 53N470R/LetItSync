@@ -344,13 +344,14 @@ wss.on('connection', (ws, req) => {
   const frames = new FixedWindowLimiter(20, 1000, 1);
   ws.on('ping', () => { if (!frames.take('frames')) ws.terminate(); });
   ws.on('pong', data => {
-    if (!frames.take('frames')) { ws.terminate(); return; }
+    const key = data.length === 4 ? data.readUInt32BE(0) : undefined;
+    const sent = key === undefined ? undefined : probes.get(key);
+    // A burst of unique replies to our own bounded probes is not unsolicited frame flooding.
+    if (sent === undefined && !frames.take('frames')) { ws.terminate(); return; }
     alive = true; const d = room?.devices.get(id); const at = now();
     if (!d || d.socket !== ws) return;
     d.lastSeen = at;
-    if (data.length !== 4) return;
-    const key = data.readUInt32BE(0), sent = probes.get(key);
-    if (sent === undefined) return;
+    if (key === undefined || sent === undefined) return;
     probes.delete(key);
     if (at - sent > 2000) return;
     d.pingMs = at - sent; d.pingAt = at; d.rttMs = d.pingMs;
@@ -358,7 +359,7 @@ wss.on('connection', (ws, req) => {
   const probe = () => {
     if (!room || ws.readyState !== 1) return;
     const at = now();
-    for (const [key, sent] of probes) if (at - sent >= 2000) probes.delete(key);
+    for (const [key, sent] of probes) if (at - sent >= 10_000) probes.delete(key);
     const key = probeId++ >>> 0, payload = Buffer.alloc(4); payload.writeUInt32BE(key);
     probes.set(key, at);
     // Browsers answer protocol pings without depending on page timers or report versions.

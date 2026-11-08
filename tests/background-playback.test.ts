@@ -5,13 +5,15 @@ import type { RoomSnapshot } from '../shared/protocol.js';
 
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 
-for (const hidden of [true, false]) test(`next track becomes ready with suspended fade timers (${hidden ? 'already locked' : 'lock during transition'})`, async t => {
+for (const mode of ['already locked', 'lock during transition', 'all timers suspended']) test(`next track becomes ready with suspended fade timers (${mode})`, async t => {
+  const hidden = mode !== 'lock during transition';
   const originals = new Map<string, PropertyDescriptor | undefined>();
   class AudioOutput extends EventTarget {
     paused = false; readyState = 4; seeking = false; playbackRate = 1;
+    starts = 0;
     muted = false; volume = .8; src = 'blob:a'; currentTime = 10;
     setAttribute() {} removeAttribute() {} load() { this.paused = true; this.currentTime = 0; }
-    async play() { this.paused = false; }
+    async play() { this.paused = false; this.starts++; }
     pause() { this.paused = true; }
   }
   const document = Object.assign(new EventTarget(), { hidden });
@@ -46,9 +48,24 @@ for (const hidden of [true, false]) test(`next track becomes ready with suspende
     await preparing;
     await engine.apply({ ...room, timeline: { ...room.timeline, status: 'playing', anchorTime: at + 200 } });
     assert.equal(engine.audio.paused, true, 'preserve the shared start deadline');
-    at += 200; t.mock.timers.tick(200); await flush();
+    at += 200;
+    if (mode === 'all timers suspended') connection.onClock(); else t.mock.timers.tick(200);
+    await flush();
     assert.equal(engine.audio.paused, false); assert.ok(engine.audio.volume > 0);
+    connection.onClock();
+    assert.equal((engine.audio as unknown as AudioOutput).starts, 1, 'clock and timer paths must not start the track twice');
     assert.equal(document.hidden, true, 'no unlock or foreground event was needed');
+    let finishNextDownload!: (url: string) => void;
+    engine.loader.load = () => new Promise(resolve => { finishNextDownload = resolve; });
+    engine.audio.currentTime = 10;
+    const nextRoom: RoomSnapshot = { ...room, tracks: [{ ...room.tracks[0], id: 'c' }],
+      timeline: { ...room.timeline, version: 3, trackId: 'c', status: 'playing', anchorTime: at - 1000 } };
+    const nextApply = engine.apply(nextRoom); await flush();
+    at += 100; connection.onClock();
+    assert.equal(engine.metrics.driftMs, null, 'the old song must not report drift against the next song');
+    assert.equal(engine.metrics.state, 'loading', 'keep loading visible while the previous source is retained');
+    assert.equal(engine.audio.playbackRate, 1, 'do not correct the previous song against the new timeline');
+    finishNextDownload('blob:c'); await nextApply;
   } finally {
     engine.dispose(); void preparing?.catch(() => {});
     for (const [key, original] of originals) {

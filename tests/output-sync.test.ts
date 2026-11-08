@@ -188,7 +188,7 @@ test('normal output drift converges through rate changes without a hard seek', (
       const expected = (step - 1) * .25;
       const result = controller.step(audiblePosition(media, delay, controller.rate) - expected, .25, step * 250);
       assert.equal(result.hard, false);
-      assert.ok(result.rate >= .985 && result.rate <= 1.015);
+      assert.ok(result.rate >= .9775 && result.rate <= 1.0225);
       media += result.rate * .25;
     }
     assert.ok(Math.abs(audiblePosition(media, delay, controller.rate) - 300) < .012);
