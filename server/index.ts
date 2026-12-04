@@ -67,7 +67,7 @@ app.use((req, res, next) => {
     "default-src 'self'", "base-uri 'none'", "object-src 'none'", "frame-ancestors 'none'", "form-action 'self'",
     `script-src 'self'${seoHash}${dev ? " 'unsafe-inline'" : ''}`, "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com", "img-src 'self' blob: data:", "media-src 'self' blob:",
-    `connect-src 'self' ${siteOrigin.replace(/^http/, 'ws')}${dev ? ' ws: http:' : ''}${storage.cloud ? ' ' + new URL(process.env.SUPABASE_URL!).origin : ''}`,
+    `connect-src 'self' ${siteOrigin.replace(/^http/, 'ws')}${dev ? ' ws: http:' : ''}${storage.cloud ? ' ' + storage.mediaOrigin : ''}`,
     "worker-src 'self' blob:", "manifest-src 'self'"
   ].join('; '));
   if (process.env.NODE_ENV === 'production') res.setHeader('Strict-Transport-Security', 'max-age=31536000');

@@ -97,3 +97,19 @@ See [adversarial security follow-up](docs/security-follow-up.md), [third and fin
 `.npmrc` includes build dependencies so plain `npm ci` also works when the host sets `NODE_ENV=production`. After compilation, a native runtime-only installation can use `npm ci --omit=dev --include=prod` followed by `npm start`; the Docker runtime stage already installs production dependencies only. No compiler/Vite is used by the production server. Production client/server source maps are disabled; clean builds remove obsolete map files. Vite automatically exposes no environment variables in this app (`envPrefix: []`); commit metadata is explicitly validated and embedded.
 
 The SQL protects default and previous branded audio buckets. For another custom bucket, manually apply equivalent restrictive object policies and confirm no anonymous/authenticated policy grants access. A private bucket flag alone does not override a permissive storage policy. Configure the reverse proxy to preserve the public Host, support upgrades, overwrite/append forwarding headers correctly, and expose the backend only through that proxy before trusting its verified CIDRs. Match proxy body/time limits to the configured upload limit/deadline.
+
+## Turso and Backblaze B2 migration
+
+Use a dedicated Turso database and a private Backblaze B2 bucket with public access disabled. Configure the server variables in `.env.example`. Give the B2 application key object read/write access only to this bucket. Configure B2 S3 CORS to allow `GET` and `HEAD` for the LetItSync web origin, allow the `Range` request header and expose `Content-Range` and `Accept-Ranges`. Set the bucket lifecycle to Keep only the last version so hidden and older versions are removed. Keep signing keys and backup data out of Git.
+
+With writes stopped on the old instance, export `letitsync_rooms` as a JSON array of room records or rows containing `code` and `data`. Save it as `rooms.json` in a private backup directory. Download every referenced audio and artwork object into the backup's `audio/` subdirectory, using the exact stored filenames.
+
+Build the app, then validate the backup:
+
+```sh
+node dist/server/import-library.js /absolute/path/to/backup
+```
+
+After validation, run with server-only target credentials and add `--apply`. The importer uploads to a dedicated bucket, verifies object contents via SHA-256, and writes room records only after every object verifies. A retry can reuse objects that match exactly. For recovery after launch, stop writes to the target and take a target backup first. The importer aborts if an old room code is already in use and never overwrites an existing room. Keep the source backup until the live service has passed room, playlist, artwork and synchronized playback checks.
+
+Set `STORAGE_BACKEND=turso-b2` on Voroa after the import passes, or use a new empty database and bucket to launch without the old library. The default library limit in this mode is 4 GiB. Keep any configured increase below the account's available B2 allowance.

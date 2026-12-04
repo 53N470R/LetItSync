@@ -1,3 +1,4 @@
+import { TursoB2 } from './turso-b2.js';
 import { DatabaseSync } from 'node:sqlite';
 import { createReadStream, mkdirSync, existsSync } from 'node:fs';
 import { stat, unlink, readdir, lstat } from 'node:fs/promises';
@@ -14,7 +15,7 @@ export interface StoredRoom {
   shuffle: ShuffleData; members: StoredMember[]; updatedAt: number;
   pendingDeletes?: { filename: string; bytes: number }[];
 }
-function validateRoom(room: StoredRoom): void {
+export function validateRoom(room: StoredRoom): void {
   const uuid = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
   const text = (value: unknown, size: number) => typeof value === 'string' && value.length <= size;
   const numeric = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -45,9 +46,11 @@ function validateRoom(room: StoredRoom): void {
 }
 /** One process owns room state. Cloud writes never run on the playback clock. */
 export class Storage {
-  readonly root = resolve(process.env.DATA_DIR || (process.env.STORAGE_BACKEND === 'supabase' ? process.env.TMP_DIR || join(tmpdir(), 'letitsync') : 'data'));
+  readonly root = resolve(process.env.DATA_DIR || (['supabase', 'turso-b2'].includes(process.env.STORAGE_BACKEND || '') ? process.env.TMP_DIR || join(tmpdir(), 'letitsync') : 'data'));
   readonly uploads = resolve(this.root, 'audio');
-  readonly cloud = process.env.STORAGE_BACKEND === 'supabase';
+  readonly cloud = ['supabase', 'turso-b2'].includes(process.env.STORAGE_BACKEND || '');
+  private provider?: TursoB2;
+  get mediaOrigin(): string { return this.provider?.mediaOrigin || this.url; }
   private db?: DatabaseSync;
   private url = '';
   private key = '';
@@ -61,15 +64,17 @@ export class Storage {
   private reservedTracks = 0;
   private closing = false;
   healthy = true;
-  private libraryLimit = Number(process.env.MAX_LIBRARY_MB || (this.cloud ? 800 : 4096)) * 1024 * 1024;
+  private libraryLimit = Number(process.env.MAX_LIBRARY_MB || (process.env.STORAGE_BACKEND === 'supabase' ? 800 : 4096)) * 1024 * 1024;
 
   private constructor() {
     const backend = process.env.STORAGE_BACKEND || 'local';
-    if (!['local', 'supabase'].includes(backend)) throw new Error('STORAGE_BACKEND must be local or supabase.');
+    if (!['local', 'supabase', 'turso-b2'].includes(backend)) throw new Error('STORAGE_BACKEND must be local, supabase or turso-b2.');
     if (process.env.NODE_ENV === 'production' && backend === 'local' && (process.env.LOCAL_STORAGE_PERSISTENT !== 'true' || !process.env.DATA_DIR || !isAbsolute(process.env.DATA_DIR))) throw new Error('Production local storage requires an absolute DATA_DIR on a persistent volume and LOCAL_STORAGE_PERSISTENT=true. Use supabase for ephemeral containers.');
     if (!(this.libraryLimit > 0) || !Number.isFinite(this.libraryLimit) || this.libraryLimit > 1024 ** 4) throw new Error('MAX_LIBRARY_MB must be a finite positive limit below 1 TiB.');
     try { mkdirSync(this.uploads, { recursive: true, mode: 0o700 }); } catch { throw new Error('DATA_DIR/TMP_DIR must be writable by the server user.'); }
-    if (this.cloud) {
+    if (backend === 'turso-b2') {
+      this.provider = new TursoB2();
+    } else if (this.cloud) {
       this.url = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
       this.key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
       if (!this.url || !this.key) throw new Error('Supabase requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the server.');
@@ -99,7 +104,21 @@ export class Storage {
     const storage = new Storage();
     try {
     if ((await lstat(storage.uploads)).isSymbolicLink()) throw new Error('Storage upload directory cannot be a symlink.');
-    if (storage.cloud) {
+    if (storage.provider) {
+      await storage.provider.open();
+      let after = '';
+      for (;;) {
+        const rows = await storage.provider.rooms(after);
+        for (const row of rows) {
+          const room: StoredRoom = JSON.parse(row.data);
+          if (room.code !== row.code) throw new Error('Saved room key does not match the snapshot.');
+          storage.loaded.push(room);
+        }
+        if (storage.loaded.length > limits.rooms) throw new Error('Saved rooms exceed MAX_ROOMS.');
+        if (rows.length < 25) break;
+        after = rows[rows.length - 1].code;
+      }
+    } else if (storage.cloud) {
       // Paginate: REST result caps must not discard older rooms on restart.
       for (let offset = 0; ; offset += 25) {
         const response = await storage.request(`/rest/v1/letitsync_rooms?select=data&order=code.asc&limit=25&offset=${offset}`);
@@ -137,7 +156,7 @@ export class Storage {
       if (storage.cloud || !referenced.has(filename)) await storage.discardTemporary(filename);
     }
     return storage;
-    } catch (error) { storage.db?.close(); throw error; }
+    } catch (error) { storage.db?.close(); storage.provider?.close(); throw error; }
   }
 
   load(): StoredRoom[] { return this.loaded; }
@@ -195,11 +214,14 @@ export class Storage {
     this.draining = (async () => {
       while (this.dirty.size) {
         const batch = [...this.dirty].slice(0, 25);
-        const response = await this.request('/rest/v1/letitsync_rooms?on_conflict=code', {
-          method: 'POST', headers: { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
-          body: JSON.stringify(batch.map(([code, data]) => ({ code, data: JSON.parse(data) })))
-        });
-        await response.body?.cancel();
+        if (this.provider) await this.provider.save(batch);
+        else {
+          const response = await this.request('/rest/v1/letitsync_rooms?on_conflict=code', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+            body: JSON.stringify(batch.map(([code, data]) => ({ code, data: JSON.parse(data) })))
+          });
+          await response.body?.cancel();
+        }
         for (const [code, snapshot] of batch) if (this.dirty.get(code) === snapshot) this.dirty.delete(code);
       }
       this.healthy = true;
@@ -235,6 +257,7 @@ export class Storage {
     safeFilename(filename);
     if (!this.cloud) return;
     const path = this.localPath(filename);
+    if (this.provider) return this.provider.put(filename, path, mime, signal);
     const { size } = await stat(path);
     const stream = createReadStream(path);
     try {
@@ -247,7 +270,8 @@ export class Storage {
 
   async removeFile(filename: string): Promise<void> {
     safeFilename(filename);
-    try { if (this.cloud) {
+    try { if (this.provider) await this.provider.remove(filename);
+    else if (this.cloud) {
       const response = await this.request(`/storage/v1/object/${this.bucket}`, {
         method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefixes: [filename] })
       });
@@ -260,6 +284,7 @@ export class Storage {
 
   async signedUrl(filename: string): Promise<string> {
     safeFilename(filename);
+    if (this.provider) return this.provider.download(filename);
     const response = await this.request(`/storage/v1/object/sign/${this.bucket}/${encodeURIComponent(filename)}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expiresIn: 300 })
     });
@@ -273,6 +298,7 @@ export class Storage {
     try { await this.flush(); } finally {
       if (this.retry) clearTimeout(this.retry);
       this.db?.close();
+      this.provider?.close();
     }
   }
 }
