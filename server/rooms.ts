@@ -196,7 +196,7 @@ export class Room {
     if (!ready.length) return;
     // One ready listener can start. Late devices catch up without rescheduling the room.
     const rtt = Math.max(...ready.map(device => device.rttMs));
-    const outputDelay = Math.max(...ready.map(device => Math.min(MAX_LATENCY_MS, device.latencyMs + device.autoDelayMs)));
+    const outputDelay = Math.max(...ready.map(device => device.latencyMs));
     this.stored.timeline = { ...this.timeline, status: 'playing', anchorTime: now() + outputDelay + Math.max(100, Math.ceil(rtt * 2)), pauseAt: null };
     this.barrier = null; this.persist(); this.broadcast();
   }

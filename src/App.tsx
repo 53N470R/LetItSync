@@ -12,7 +12,6 @@ import { readPreference as read, writePreference as write } from './preferences.
 import { uploadSelection, UploadRequestError, retryAfter, type UploadResult } from './uploads.js';
 
 const PRESETS = [
-  { id: 'auto', label: 'Automatic output delay', icon: Settings2, latency: 0 },
   { id: 'speaker', label: 'Device speaker', icon: Smartphone, latency: 0 },
   { id: 'wired', label: 'Wired headphones · 100 ms', icon: Headphones, latency: 100 },
   { id: 'bt280', label: 'Bluetooth · 280 ms', icon: Bluetooth, latency: 280 },
@@ -62,8 +61,11 @@ export function App() {
   const [npOpen, setNpOpen] = useState(false);
   const [openSong, setOpenSong] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; text: string; ok: string; danger: boolean; resolve: (ok: boolean) => void } | null>(null);
-  const [output, setOutput] = useState<Output | null>(() => read<Output | null>('letitsync-output', null));
-  const [outputDraft, setOutputDraft] = useState<Output>(output || { preset: 'auto', latencyMs: 0 });
+  const [output, setOutput] = useState<Output | null>(() => {
+    const saved = read<Output | null>('letitsync-output', null);
+    return saved?.preset === 'auto' ? { preset: 'speaker', latencyMs: 0 } : saved;
+  });
+  const [outputDraft, setOutputDraft] = useState<Output>(output || { preset: 'speaker', latencyMs: 0 });
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [query, setQuery] = useState('');
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -86,8 +88,7 @@ export function App() {
     write('letitsync-session', JSON.stringify(session));
     const conn = new RoomConnection(session); const player = new PlaybackEngine(conn);
     connection.current = conn; engine.current = player;
-    if (output?.preset === 'auto') player.setAutomaticLatency(output.latencyMs);
-    else if (output) player.setLatency(output.latencyMs);
+    if (output) player.setLatency(output.latencyMs);
     conn.onRoom = next => { setRoom(next); void player.apply(next); };
     conn.onListeners = listeners => setRoom(previous => previous ? { ...previous, listeners } : previous);
     conn.onConnection = value => { setConnected(value); player.setConnected(value); };
@@ -99,7 +100,7 @@ export function App() {
     const wake = () => { if (player.enabled || waking) return; waking = true; void player.unlock().catch(() => {}).finally(() => { waking = false; }); };
     document.addEventListener('pointerdown', wake, true); document.addEventListener('keydown', wake, true);
     if (output) wake();
-    if (!output) { setPanel('settings'); setOutputDraft({ preset: 'auto', latencyMs: 0 }); }
+    if (!output) { setPanel('settings'); setOutputDraft({ preset: 'speaker', latencyMs: 0 }); }
     return () => {
       document.removeEventListener('pointerdown', wake, true); document.removeEventListener('keydown', wake, true);
       uploadController.current?.abort(); uploadController.current = null;
@@ -190,12 +191,11 @@ export function App() {
   const saveOutput = () => {
     const value = { preset: outputDraft.preset, latencyMs: clamp(outputDraft.latencyMs, 0, 2000) };
     setOutput(value); write('letitsync-output', JSON.stringify(value));
-    if (value.preset === 'auto') engine.current?.setAutomaticLatency(value.latencyMs);
-    else engine.current?.setLatency(value.latencyMs);
+    engine.current?.setLatency(value.latencyMs);
     enable();
     if (panel === 'settings') setPanel(null); else setToast('Output settings saved on this device.');
   };
-  const openSettings = () => { setOutputDraft(output || { preset: 'auto', latencyMs: 0 }); setPanel(null); setNpOpen(false); setView('tune'); };
+  const openSettings = () => { setOutputDraft(output || { preset: 'speaker', latencyMs: 0 }); setPanel(null); setNpOpen(false); setView('tune'); };
   const share = async () => {
     if (!room) return;
     const url = `${location.origin}/?room=${room.code}`;
@@ -255,8 +255,7 @@ export function App() {
     else if (!engine.current?.enabled) { void engine.current?.unlock().then(() => action('play')).catch(e => setToast(e.message)); }
     else action('play');
   };
-  const displayedOutputDelay = outputDraft.preset === 'auto' && metrics?.latencySource === 'automatic' ? metrics.latencyMs : outputDraft.latencyMs;
-  const tuneControls = <><div className="modal-intro"><span className="settings-symbol"><Headphones size={25}/></span><p>{!output ? 'Use Automatic to compensate output delay, or choose a manual Bluetooth or wired preset.' : 'Match what you hear to the room. Your settings stay on this device.'}</p></div><div className="preset-grid">{PRESETS.map(preset => <button key={preset.id} className={`preset ${outputDraft.preset === preset.id ? 'selected' : ''}`} onClick={() => setOutputDraft({ preset: preset.id, latencyMs: preset.id === 'auto' ? outputDraft.latencyMs : preset.latency })}><preset.icon size={21}/><span>{preset.label}<small>{preset.id === 'auto' ? 'Use browser timing' : preset.latency ? `${preset.latency} ms starting estimate` : 'Near-zero delay'}</small></span>{outputDraft.preset === preset.id && <Check size={17}/>}</button>)}</div>{output?.preset === 'auto' && <p className="small" role="status">{metrics?.latencySource === 'automatic' ? `Automatic delay: ${metrics.latencyMs} ms (browser estimate)` : 'No output timing reported. Choose a manual preset or enter a delay if Automatic cannot detect it.'}</p>}<p className="small automatic-compensation">Output compensation: {Math.min(2000, (metrics?.latencyMs || 0) + (metrics?.autoDelayMs || 0))} ms · Automatic timing adjustment: {metrics?.autoDelayMs || 0} ms. Updates on every 100 ms sync cycle while playing; alignment settles smoothly toward 0 ms.</p><div className="delay-control"><label htmlFor="delay">Manual output delay <span><input id="delay" type="number" inputMode="numeric" min="0" max="2000" step="1" value={displayedOutputDelay} onChange={e => setOutputDraft({ ...outputDraft, preset: 'custom', latencyMs: clamp(Number(e.target.value) || 0, 0, 2000) })}/> ms</span></label><input aria-label="Adjust output delay" type="range" min="0" max="2000" step="1" value={displayedOutputDelay} onChange={e => setOutputDraft({ ...outputDraft, preset: 'custom', latencyMs: Number(e.target.value) })}/><div className="range-labels"><span>0 ms</span><span>2,000 ms</span></div><p>Automatic uses browser-reported output timing where available. Choosing a preset or editing the delay overrides automatic timing. If this device sounds late, increase the manual delay; if early, decrease it. Changes settle smoothly without skipping audio. Browser estimates may need manual adjustment.</p></div><details className="settings-details"><summary>Phone listening tips</summary><p>Enable audio before locking your phone. Lock-screen controls follow the shared room. Screen-off playback depends on your browser and battery settings; browsers can suspend networking and scheduled actions. Return to the app to refresh sync. On iPhone, volume is controlled by the device buttons.</p></details><label className="checkbox-label"><input type="checkbox" checked={showDiagnostics} onChange={e => setShowDiagnostics(e.target.checked)}/> Show advanced diagnostics</label>{showDiagnostics && <DiagnosticsView metrics={metrics} connected={connected}/>}<button className="primary-button full-width" onClick={saveOutput}><Check size={18}/> Save & enable audio</button></>;
+  const tuneControls = <><div className="modal-intro"><span className="settings-symbol"><Headphones size={25}/></span><p>{!output ? 'Choose the output you use on this device, or enter a manual delay.' : 'Match what you hear to the room. Your settings stay on this device.'}</p></div><div className="preset-grid">{PRESETS.map(preset => <button key={preset.id} className={`preset ${outputDraft.preset === preset.id ? 'selected' : ''}`} onClick={() => setOutputDraft({ preset: preset.id, latencyMs: preset.latency })}><preset.icon size={21}/><span>{preset.label}<small>{preset.latency ? `${preset.latency} ms starting estimate` : 'Near-zero delay'}</small></span>{outputDraft.preset === preset.id && <Check size={17}/>}</button>)}</div><div className="delay-control"><label htmlFor="delay">Manual output delay <span><input id="delay" type="number" inputMode="numeric" min="0" max="2000" step="1" value={outputDraft.latencyMs} onChange={e => setOutputDraft({ ...outputDraft, preset: 'custom', latencyMs: clamp(Number(e.target.value) || 0, 0, 2000) })}/> ms</span></label><input aria-label="Adjust output delay" type="range" min="0" max="2000" step="1" value={outputDraft.latencyMs} onChange={e => setOutputDraft({ ...outputDraft, preset: 'custom', latencyMs: Number(e.target.value) })}/><div className="range-labels"><span>0 ms</span><span>2,000 ms</span></div><p>If this device sounds late, increase the manual delay. If it sounds early, decrease it. Changes settle smoothly without skipping audio.</p></div><details className="settings-details"><summary>Phone listening tips</summary><p>Enable audio before locking your phone. Lock-screen controls follow the shared room. Screen-off playback depends on your browser and battery settings; browsers can suspend networking and scheduled actions. Return to the app to refresh sync. On iPhone, volume is controlled by the device buttons.</p></details><label className="checkbox-label"><input type="checkbox" checked={showDiagnostics} onChange={e => setShowDiagnostics(e.target.checked)}/> Show advanced diagnostics</label>{showDiagnostics && <DiagnosticsView metrics={metrics} connected={connected}/>}<button className="primary-button full-width" onClick={saveOutput}><Check size={18}/> Save & enable audio</button></>;
   const busyRoom = !connected || deletingAll;
   const position = seekDraft ?? metrics?.position ?? room?.timeline.position ?? 0;
   const duration = current?.duration || 0;
@@ -386,7 +385,7 @@ export function App() {
       {panel === 'people' && <><div className="sheet-backdrop" onClick={() => setPanel(null)}/><div className="sheet" role="dialog" aria-label="In this room">
         <div className="sheet-grip" onClick={() => setPanel(null)}/>
         <div className="sheet-head"><h3>In this room</h3><span className="small">{listening} of {listeners.length} listening</span></div>
-        <ul className="people">{listeners.map(listener => { const state = listenerState(listener); return <li key={listener.id}><div className="avatar" style={{ '--h': hueOf(listener.name) } as React.CSSProperties}>{listener.name.slice(0, 1).toUpperCase()}</div><div className="who"><b>{listener.name}{listener.id === session.listenerId ? ' (you)' : ''}</b><span className={state.tone}>{state.text}{(listener.latencyMs || listener.autoDelayMs) ? ` · Output compensation ${Math.min(2000, listener.latencyMs + (listener.autoDelayMs || 0))} ms` : ''}</span><span className="listener-telemetry dim-t">Ping: {!connected ? 'Reconnecting' : listener.pingMs == null ? 'Waiting…' : `${Math.round(listener.pingMs)} ms`} · Sync (est.): {listener.driftMs == null ? 'Waiting…' : `${listener.driftMs >= 0 ? '+' : ''}${listener.driftMs.toFixed(1)} ms`}</span></div><span className={`badge ${listener.active ? 'on' : ''}`}>{listener.active ? <><Headphones size={12}/> Listening</> : 'Sound off'}</span></li>; })}</ul>
+        <ul className="people">{listeners.map(listener => { const state = listenerState(listener); return <li key={listener.id}><div className="avatar" style={{ '--h': hueOf(listener.name) } as React.CSSProperties}>{listener.name.slice(0, 1).toUpperCase()}</div><div className="who"><b>{listener.name}{listener.id === session.listenerId ? ' (you)' : ''}</b><span className={state.tone}>{state.text}{listener.latencyMs ? ` · Output delay ${listener.latencyMs} ms` : ''}</span><span className="listener-telemetry dim-t">Ping: {!connected ? 'Reconnecting' : listener.pingMs == null ? 'Waiting…' : `${Math.round(listener.pingMs)} ms`} · Sync (est.): {listener.driftMs == null ? 'Waiting…' : `${listener.driftMs >= 0 ? '+' : ''}${listener.driftMs.toFixed(1)} ms`}</span></div><span className={`badge ${listener.active ? 'on' : ''}`}>{listener.active ? <><Headphones size={12}/> Listening</> : 'Sound off'}</span></li>; })}</ul>
         <button className="secondary-button full-width" onClick={() => void share()}><Users size={18}/> Invite your people</button>
       </div></>}
     </>}
@@ -402,7 +401,7 @@ export function App() {
 }
 
 function DiagnosticsView({ metrics, connected }: { metrics: Diagnostics | null; connected: boolean }) {
-  const values = [ ['Connection', connected ? 'Connected' : 'Reconnecting'], ['Sync state', metrics?.state || 'waiting'], ['Round-trip time', `${(metrics?.rtt || 0).toFixed(1)} ms`], ['Clock offset', `${(metrics?.offset || 0).toFixed(1)} ms`], ['Output timing', metrics?.latencySource === 'automatic' ? 'Automatic (browser estimate)' : metrics?.latencySource === 'manual' ? 'Manual override' : 'Unavailable - manual fallback'], ['Output delay', `${metrics?.latencyMs || 0} ms`], ['Estimated audible drift', metrics?.driftMs == null ? 'Not measured' : `${metrics.driftMs.toFixed(1)} ms`], ['Playback rate', `${(metrics?.rate || 1).toFixed(5)}×`], ['Readiness', metrics?.ready ? 'Ready' : 'Waiting'], ['Timeline version', `${metrics?.version || 0}`] ];
+  const values = [ ['Connection', connected ? 'Connected' : 'Reconnecting'], ['Sync state', metrics?.state || 'waiting'], ['Round-trip time', `${(metrics?.rtt || 0).toFixed(1)} ms`], ['Clock offset', `${(metrics?.offset || 0).toFixed(1)} ms`], ['Output delay', `${metrics?.latencyMs || 0} ms`], ['Estimated audible drift', metrics?.driftMs == null ? 'Not measured' : `${metrics.driftMs.toFixed(1)} ms`], ['Playback rate', `${(metrics?.rate || 1).toFixed(5)}×`], ['Readiness', metrics?.ready ? 'Ready' : 'Waiting'], ['Timeline version', `${metrics?.version || 0}`] ];
   return <dl className="diagnostics">{values.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
 }
 function Welcome({ onJoin, notify, theme, toggleTheme }: { onJoin: (session: Session) => void; notify: (message: string) => void; theme: string; toggleTheme: () => void }) {
