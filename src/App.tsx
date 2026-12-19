@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, Bluetooth, Check, ChevronDown, ChevronRight, ChevronUp, Clock, DoorOpen, Ellipsis, Headphones, Library, ListMusic, ListPlus, LoaderCircle, LogIn, LogOut, Moon, Pause, Play, Plus, Radio, Search, Settings2, Share2, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sun, Trash2, Upload, Users, Volume2, VolumeX, X } from 'lucide-react';
+import { ArrowLeft, Check, ChevronDown, ChevronRight, ChevronUp, Clock, DoorOpen, Ellipsis, Headphones, Library, ListMusic, ListPlus, LoaderCircle, LogIn, LogOut, Moon, Pause, Play, Plus, Search, Settings2, Share2, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Sun, Trash2, Upload, Users, Volume2, VolumeX, X } from 'lucide-react';
 import type { Action, Listener, RoomSnapshot, Session, Track } from '../shared/protocol.js';
-import { clamp } from '../shared/protocol.js';
 import { RoomConnection } from './sync/network.js';
 import { PlaybackEngine, type Diagnostics } from './sync/playback.js';
 import { SYNC_TARGET_MS } from './sync/controller.js';
@@ -11,19 +10,6 @@ import { PrivateArtwork, clearArtwork } from './private-artwork.js';
 import { readPreference as read, writePreference as write } from './preferences.js';
 import { uploadSelection, UploadRequestError, retryAfter, type UploadResult } from './uploads.js';
 
-const PRESETS = [
-  { id: 'auto', label: 'Automatic output delay', icon: Settings2, latency: 0 },
-  { id: 'speaker', label: 'Device speaker', icon: Smartphone, latency: 0 },
-  { id: 'wired', label: 'Wired headphones · 100 ms', icon: Headphones, latency: 100 },
-  { id: 'bt280', label: 'Bluetooth · 280 ms', icon: Bluetooth, latency: 280 },
-  { id: 'bt400', label: 'Bluetooth · 400 ms', icon: Bluetooth, latency: 400 },
-  { id: 'bt500', label: 'Bluetooth · 500 ms', icon: Bluetooth, latency: 500 },
-  { id: 'earbuds', label: 'Bluetooth · 600 ms', icon: Bluetooth, latency: 600 },
-  { id: 'headphones', label: 'Bluetooth · 700 ms', icon: Headphones, latency: 700 },
-  { id: 'car', label: 'Car Bluetooth', icon: Radio, latency: 900 },
-  { id: 'custom', label: 'Custom output', icon: Settings2, latency: 0 }
-];
-interface Output { preset: string; latencyMs: number }
 function time(seconds: number): string {
   const value = Math.max(0, Math.floor(seconds || 0)); return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`;
 }
@@ -57,16 +43,15 @@ export function App() {
   const [metrics, setMetrics] = useState<Diagnostics | null>(null);
   const [theme, setTheme] = useState(() => read('letitsync-theme', 'dark'));
   const [toast, setToast] = useState('');
-  const [panel, setPanel] = useState<'settings' | 'player-settings' | 'people' | null>(null);
+  const [panel, setPanel] = useState<'player-settings' | 'people' | null>(null);
   const [view, setView] = useState<'queue' | 'library' | 'tune'>('queue');
   const [npOpen, setNpOpen] = useState(false);
   const [openSong, setOpenSong] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; text: string; ok: string; danger: boolean; resolve: (ok: boolean) => void } | null>(null);
-  const [output, setOutput] = useState<Output | null>(() => read<Output | null>('letitsync-output', null));
-  const [outputDraft, setOutputDraft] = useState<Output>(output || { preset: 'auto', latencyMs: 0 });
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [query, setQuery] = useState('');
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [finalizingUpload, setFinalizingUpload] = useState(false);
   const [volume, setVolume] = useState(() => read('letitsync-volume', .8));
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
   const [removingTracks, setRemovingTracks] = useState<Set<string>>(new Set());
@@ -86,8 +71,6 @@ export function App() {
     write('letitsync-session', JSON.stringify(session));
     const conn = new RoomConnection(session); const player = new PlaybackEngine(conn);
     connection.current = conn; engine.current = player;
-    if (output?.preset === 'auto') player.setAutomaticLatency(output.latencyMs);
-    else if (output) player.setLatency(output.latencyMs);
     conn.onRoom = next => { setRoom(next); void player.apply(next); };
     conn.onListeners = listeners => setRoom(previous => previous ? { ...previous, listeners } : previous);
     conn.onConnection = value => { setConnected(value); player.setConnected(value); };
@@ -98,14 +81,13 @@ export function App() {
     let waking = false;
     const wake = () => { if (player.enabled || waking) return; waking = true; void player.unlock().catch(() => {}).finally(() => { waking = false; }); };
     document.addEventListener('pointerdown', wake, true); document.addEventListener('keydown', wake, true);
-    if (output) wake();
-    if (!output) { setPanel('settings'); setOutputDraft({ preset: 'auto', latencyMs: 0 }); }
+    wake();
     return () => {
       document.removeEventListener('pointerdown', wake, true); document.removeEventListener('keydown', wake, true);
       uploadController.current?.abort(); uploadController.current = null;
       for (const xhr of xhrs.current) xhr.abort(); xhrs.current.clear();
       player.dispose(); conn.dispose(); connection.current = null; engine.current = null;
-      setConnected(false); setMetrics(null); setRoom(null); setUploadProgress(null);
+      setConnected(false); setMetrics(null); setRoom(null); setUploadProgress(null); setFinalizingUpload(false);
     };
   }, [session]);
   useEffect(() => {
@@ -187,15 +169,7 @@ export function App() {
     finally { setDeletingAll(false); }
   };
   const enable = () => { void engine.current?.unlock().catch((e: Error) => setToast(e.message)); };
-  const saveOutput = () => {
-    const value = { preset: outputDraft.preset, latencyMs: clamp(outputDraft.latencyMs, 0, 2000) };
-    setOutput(value); write('letitsync-output', JSON.stringify(value));
-    if (value.preset === 'auto') engine.current?.setAutomaticLatency(value.latencyMs);
-    else engine.current?.setLatency(value.latencyMs);
-    enable();
-    if (panel === 'settings') setPanel(null); else setToast('Output settings saved on this device.');
-  };
-  const openSettings = () => { setOutputDraft(output || { preset: 'auto', latencyMs: 0 }); setPanel(null); setNpOpen(false); setView('tune'); };
+  const openSettings = () => { setPanel(null); setNpOpen(false); setView('tune'); };
   const share = async () => {
     if (!room) return;
     const url = `${location.origin}/?room=${room.code}`;
@@ -213,8 +187,12 @@ export function App() {
         const data = new FormData(); for (const file of batch) data.append('audio', file);
         return new Promise<UploadResult>((resolve, reject) => {
           const xhr = new XMLHttpRequest(); xhrs.current.add(xhr);
+          if (currentSession.current === originSession) setFinalizingUpload(false);
           xhr.open('POST', `/api/rooms/${originSession.code}/tracks`); xhr.setRequestHeader('Authorization', `Bearer ${originSession.token}`);
           xhr.upload.onprogress = event => { if (event.lengthComputable) progress(event.loaded / event.total); };
+          xhr.upload.onload = () => {
+            if (currentSession.current === originSession && !controller.signal.aborted) setFinalizingUpload(true);
+          };
           xhr.onload = () => {
             xhrs.current.delete(xhr);
             let response: (UploadResult & { error?: string }) | undefined;
@@ -233,7 +211,7 @@ export function App() {
     } catch (e) { if ((e as Error).name !== 'AbortError' && currentSession.current === originSession) setToast((e as Error).message); }
     finally {
       if (uploadController.current === controller) uploadController.current = null;
-      if (currentSession.current === originSession) { setUploadProgress(null); if (uploader.current) uploader.current.value = ''; }
+      if (currentSession.current === originSession) { setUploadProgress(null); setFinalizingUpload(false); if (uploader.current) uploader.current.value = ''; }
     }
   };
   const current = room?.tracks.find(t => t.id === room.timeline.trackId);
@@ -248,15 +226,19 @@ export function App() {
   const queue = room?.queue.map(id => room.tracks.find(t => t.id === id)).filter((t): t is Track => Boolean(t)) || [];
   const queuedIds = new Set(room?.queue || []);
   const canQueuePlayed = played.some(track => !playing || track.id !== current?.id);
-  const labels: Record<string, string> = { waiting: room?.timeline.status === 'paused' ? 'Paused together' : room?.timeline.status === 'preparing' ? 'Waiting for devices' : 'Ready when you are', loading: 'Loading track', starting: 'Starting together', synced: 'In sync (estimated)', 'minor correction': 'Aligning smoothly', 'major correction': 'Aligning smoothly', reconnecting: 'Reconnecting', 'enable audio': 'Enable audio on this device' };
-  const status = !connected ? 'Connecting to your room' : labels[metrics?.state || 'waiting'];
+  const labels: Record<string, string> = { waiting: room?.timeline.status === 'paused' ? 'Paused together' : room?.timeline.status === 'preparing' ? 'Waiting for devices' : 'Ready when you are', downloading: 'Downloading track…', loading: 'Preparing audio on this device…', starting: 'Starting audio on this device…', synced: 'Media clocks aligned (estimated)', 'minor correction': 'Aligning smoothly', 'major correction': 'Aligning smoothly', reconnecting: 'Reconnecting', 'enable audio': 'Enable audio on this device', 'audio error': 'Audio couldn’t load on this device' };
+  const status = !room ? 'Connecting to your room…' : !connected ? 'Reconnecting…' : labels[metrics?.state || 'waiting'];
+  const enablingAudio = metrics?.state === 'enable audio';
+  const audioFailed = metrics?.state === 'audio error';
+  const localPlaybackPending = playing && (!metrics || ['waiting', 'downloading', 'loading', 'starting', 'enable audio', 'audio error'].includes(metrics.state));
+  const transportLabel = audioFailed && playing ? 'Retry audio on this device' : enablingAudio && playing ? 'Enable audio on this device' : playing ? 'Pause room' : 'Play';
   const togglePlay = () => {
-    if (playing) action('pause');
+    if (playing && audioFailed) engine.current?.retryAudio();
+    else if (playing && enablingAudio) enable();
+    else if (playing) action('pause');
     else if (!engine.current?.enabled) { void engine.current?.unlock().then(() => action('play')).catch(e => setToast(e.message)); }
     else action('play');
   };
-  const displayedOutputDelay = outputDraft.preset === 'auto' && metrics?.latencySource === 'automatic' ? metrics.latencyMs : outputDraft.latencyMs;
-  const tuneControls = <><div className="modal-intro"><span className="settings-symbol"><Headphones size={25}/></span><p>{!output ? 'Use Automatic to compensate output delay, or choose a manual Bluetooth or wired preset.' : 'Match what you hear to the room. Your settings stay on this device.'}</p></div><div className="preset-grid">{PRESETS.map(preset => <button key={preset.id} className={`preset ${outputDraft.preset === preset.id ? 'selected' : ''}`} onClick={() => setOutputDraft({ preset: preset.id, latencyMs: preset.id === 'auto' ? outputDraft.latencyMs : preset.latency })}><preset.icon size={21}/><span>{preset.label}<small>{preset.id === 'auto' ? 'Use browser timing' : preset.latency ? `${preset.latency} ms starting estimate` : 'Near-zero delay'}</small></span>{outputDraft.preset === preset.id && <Check size={17}/>}</button>)}</div>{output?.preset === 'auto' && <p className="small" role="status">{metrics?.latencySource === 'automatic' ? `Automatic delay: ${metrics.latencyMs} ms (browser estimate)` : 'No output timing reported. Choose a manual preset or enter a delay if Automatic cannot detect it.'}</p>}<p className="small automatic-compensation">Output compensation: {Math.min(2000, (metrics?.latencyMs || 0) + (metrics?.autoDelayMs || 0))} ms · Automatic timing adjustment: {metrics?.autoDelayMs || 0} ms. Updates on every 100 ms sync cycle while playing; alignment settles smoothly toward 0 ms.</p><div className="delay-control"><label htmlFor="delay">Manual output delay <span><input id="delay" type="number" inputMode="numeric" min="0" max="2000" step="1" value={displayedOutputDelay} onChange={e => setOutputDraft({ ...outputDraft, preset: 'custom', latencyMs: clamp(Number(e.target.value) || 0, 0, 2000) })}/> ms</span></label><input aria-label="Adjust output delay" type="range" min="0" max="2000" step="1" value={displayedOutputDelay} onChange={e => setOutputDraft({ ...outputDraft, preset: 'custom', latencyMs: Number(e.target.value) })}/><div className="range-labels"><span>0 ms</span><span>2,000 ms</span></div><p>Automatic uses browser-reported output timing where available. Choosing a preset or editing the delay overrides automatic timing. If this device sounds late, increase the manual delay; if early, decrease it. Changes settle smoothly without skipping audio. Browser estimates may need manual adjustment.</p></div><details className="settings-details"><summary>Phone listening tips</summary><p>Enable audio before locking your phone. Lock-screen controls follow the shared room. Screen-off playback depends on your browser and battery settings; browsers can suspend networking and scheduled actions. Return to the app to refresh sync. On iPhone, volume is controlled by the device buttons.</p></details><label className="checkbox-label"><input type="checkbox" checked={showDiagnostics} onChange={e => setShowDiagnostics(e.target.checked)}/> Show advanced diagnostics</label>{showDiagnostics && <DiagnosticsView metrics={metrics} connected={connected}/>}<button className="primary-button full-width" onClick={saveOutput}><Check size={18}/> Save & enable audio</button></>;
   const busyRoom = !connected || deletingAll;
   const position = seekDraft ?? metrics?.position ?? room?.timeline.position ?? 0;
   const duration = current?.duration || 0;
@@ -270,7 +252,7 @@ export function App() {
     if (!listener.ready) return { tone: 'dim-t', text: 'Preparing audio' };
     if (!playing || listener.driftMs == null) return { tone: 'good-t', text: 'Ready to listen' };
     const ms = Math.round(Math.abs(listener.driftMs));
-    return Math.abs(listener.driftMs) <= SYNC_TARGET_MS ? { tone: 'good-t', text: 'In sync (estimated)' } : ms < 40 ? { tone: 'ok-t', text: `${ms} ms out` } : { tone: 'bad-t', text: `Aligning smoothly · ${ms} ms` };
+    return Math.abs(listener.driftMs) <= SYNC_TARGET_MS ? { tone: 'good-t', text: 'Media clocks aligned (estimated)' } : ms < 40 ? { tone: 'ok-t', text: `${ms} ms out` } : { tone: 'bad-t', text: `Aligning smoothly · ${ms} ms` };
   };
   const volumeControls = <>
     <IconButton label={volume ? 'Mute this device' : 'Unmute this device'} className="sm" onClick={() => { const value = volume ? 0 : .8; setVolume(value); engine.current?.setVolume(value); }}>{volume ? <Volume2 size={17}/> : <VolumeX size={17}/>}</IconButton>
@@ -279,7 +261,7 @@ export function App() {
   </>;
   const transport = (large: boolean) => <>
     <IconButton label="Previous track" className={large ? 'lg' : ''} disabled={!connected || !room || room.historyIndex <= 0} onClick={() => action('previous')}><SkipBack size={large ? 28 : 24} fill="currentColor"/></IconButton>
-    <button type="button" className={`play-btn ${large ? 'xl' : ''}`} title={playing ? 'Pause' : 'Play'} aria-label={playing ? 'Pause' : 'Play'} disabled={!connected || !room?.tracks.length} onClick={togglePlay}>{playing ? <Pause key="pause" size={large ? 28 : 18} fill="currentColor"/> : <Play key="play" size={large ? 28 : 18} fill="currentColor"/>}</button>
+    <button type="button" className={`play-btn ${large ? 'xl' : ''}`} title={transportLabel} aria-label={transportLabel} disabled={!connected || !room?.tracks.length} onClick={togglePlay}>{localPlaybackPending && !enablingAudio && !audioFailed ? <LoaderCircle className="spin" size={large ? 28 : 18}/> : playing && !enablingAudio && !audioFailed ? <Pause key="pause" size={large ? 28 : 18} fill="currentColor"/> : <Play key="play" size={large ? 28 : 18} fill="currentColor"/>}</button>
     <IconButton label="Next track" className={large ? 'lg' : ''} disabled={!connected || !room?.nextTrackId} onClick={() => action('next')}><SkipForward size={large ? 28 : 24} fill="currentColor"/></IconButton>
   </>;
   return <>
@@ -298,15 +280,16 @@ export function App() {
         <nav className="tabs" style={{ '--tab-i': view === 'queue' ? 0 : view === 'library' ? 1 : 2 } as React.CSSProperties}>
           <button className={`tab ${view === 'queue' ? 'active' : ''}`} onClick={() => setView('queue')}><ListMusic size={16}/>Queue</button>
           <button className={`tab ${view === 'library' ? 'active' : ''}`} onClick={() => setView('library')}><Library size={16}/>Library</button>
-          <button className={`tab ${view === 'tune' ? 'active' : ''}`} onClick={openSettings}><SlidersHorizontal size={16}/>Tune</button>
+          <button className={`tab ${view === 'tune' ? 'active' : ''}`} onClick={openSettings}><SlidersHorizontal size={16}/>Sync</button>
         </nav>
         <main>
           <input ref={uploader} className="visually-hidden" type="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.opus,.aac,.aiff" onChange={e => void uploadFiles(e.target.files)}/>
-          {view === 'queue' && <section className="tab-page" key="queue">
+          {!room && view !== 'tune' && <p className="empty" role="status">{status}</p>}
+          {room && view === 'queue' && <section className="tab-page" key="queue">
             <label className="search queue-search"><Search size={17}/><input type="search" aria-label="Search the queue and played songs" placeholder="Search up next and played" autoComplete="off" value={query} onChange={e => setQuery(e.target.value)}/></label>
             <div className="now-card" role="button" tabIndex={0} onClick={() => setNpOpen(true)} onKeyDown={e => { if (e.key === 'Enter') setNpOpen(true); }}>{current ? <>
               <Cover track={current} size="md"/>
-              <div className="info"><div className="label state-label"><Eq playing={playing}/> {playing ? 'Now playing' : 'Paused'}</div><div className="t">{current.title}</div><div className="a">{current.artist}</div><div className="by">{status}</div></div>
+              <div className="info"><div className="label state-label"><Eq playing={playing && !localPlaybackPending}/> {localPlaybackPending ? 'Room playback' : playing ? 'Now playing' : 'Paused'}</div><div className="t">{current.title}</div><div className="a">{current.artist}</div><div className="by">{status}</div></div>
               <span className="open-hint" title="Open player"><ChevronUp size={18}/></span>
             </> : <div className="info now-empty"><b>Nothing playing</b>{queue.length ? 'Press play to start the queue.' : room?.tracks.length ? 'Pick a song in the Library, or add songs to the queue.' : 'Upload songs in the Library to get started.'}<div className="by">{status}</div></div>}</div>
             <div className="section-head"><h3>Up next <span className="count">{query ? `${shownQueue.length} of ${queue.length}` : queue.length || ''}</span></h3><div className="head-actions">
@@ -330,14 +313,16 @@ export function App() {
               </div>
             </li>)}</ul> : <p className="empty">{query && played.length ? 'No played songs match that search.' : 'Played songs show up here. They stay in the Library.'}</p>}
           </section>}
-          {view === 'library' && <section className="tab-page" key="library">
+          {room && view === 'library' && <section className="tab-page" key="library">
             <div className="lib-top"><label className="search"><Search size={17}/><input type="search" aria-label="Search room library" placeholder="Search this room's songs" autoComplete="off" value={query} onChange={e => setQuery(e.target.value)}/></label><button className="primary-button upload-button" disabled={uploadProgress !== null || !connected} onClick={() => uploader.current?.click()}>{uploadProgress !== null ? <LoaderCircle className="spin" size={17}/> : <Upload size={17}/>}<span>Upload</span></button></div>
             <div className="lib-bar"><span className="lib-count">{query ? `${libraryTracks.length} of ${room?.tracks.length || 0} songs` : `${room?.tracks.length || 0} ${room?.tracks.length === 1 ? 'song' : 'songs'}`}</span><div className="head-actions">
               <button className="text-btn" disabled={busyRoom || !room?.tracks.length} onClick={restoreQueue}><ListPlus size={14}/> Add all to queue</button>
               <button className="text-btn" disabled={busyRoom || !remaining.length} onClick={() => markAllPlayed()}><Check size={14}/> Move all to Played</button>
               <button className="text-btn danger-text" disabled={busyRoom || !room?.tracks.length || removingTracks.size > 0 || uploadProgress !== null} onClick={() => void deleteAllSongs()}>{deletingAll ? <LoaderCircle className="spin" size={14}/> : <Trash2 size={14}/>} {deletingAll ? 'Deleting…' : 'Delete all'}</button>
             </div></div>
-            {uploadProgress !== null && <div className="uploads"><div className="upload-item"><div>Uploading… {uploadProgress}%</div><div className="bar"><i style={{ width: `${uploadProgress}%` }}/></div></div></div>}
+            {uploadProgress !== null && <div className="uploads"><div className="upload-item" role="status"><div>{finalizingUpload ? 'Finalizing upload…' : `Uploading… ${uploadProgress}%`}</div>{finalizingUpload
+              ? <p className="small">The server is checking and saving your songs.</p>
+              : <div className="bar"><i style={{ width: `${uploadProgress}%` }}/></div>}</div></div>}
             {!room?.tracks.length ? <div className="empty-lib" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); void uploadFiles(e.dataTransfer.files); }}><h4>No songs yet</h4><p>Drop your audio files here, or upload a few favorites. Everyone in this room can play them. MP3, M4A, WAV, FLAC and more.</p><button className="primary-button upload-button" onClick={() => uploader.current?.click()} disabled={!connected || uploadProgress !== null}><Upload size={17}/> Upload songs</button></div>
               : libraryTracks.length ? <ul className="list lib">{libraryTracks.map(track => { const isCurrent = current?.id === track.id; const queued = queuedIds.has(track.id); const wasPlayed = playedIds.has(track.id); return <li className={`row ${openSong === track.id ? 'open' : ''} ${isCurrent ? 'playing' : ''}`} key={track.id}>
                 <Cover track={track}/>
@@ -355,11 +340,14 @@ export function App() {
                 </div>}
               </li>; })}</ul> : <p className="empty">No songs match that search.</p>}
           </section>}
-          {view === 'tune' && <section className="tab-page tune-page" key="tune"><div className="page-heading"><div><span className="eyebrow"><span className="live-dot"/> TUNE</span><h1>Bluetooth Delay Counter</h1></div></div>{tuneControls}</section>}
+          {view === 'tune' && <section className="tab-page tune-page" key="tune"><div className="page-heading"><div><h1>Playback diagnostics</h1></div></div>
+            <p>Sync estimates compare this browser’s media position with the room clock. Speakers and Bluetooth may add their own delay.</p>
+            <label className="checkbox-label"><input type="checkbox" checked={showDiagnostics} onChange={event => setShowDiagnostics(event.target.checked)}/> Show advanced diagnostics</label>
+            {showDiagnostics && <DiagnosticsView metrics={metrics} connected={connected}/>}</section>}
         </main>
         <div className={`mini ${playing ? 'playing' : ''}`} role="button" tabIndex={0} aria-label="Open player" onClick={() => setNpOpen(true)} onKeyDown={e => { if (e.key === 'Enter' && e.target === e.currentTarget) setNpOpen(true); }}>
           <div className="mini-progress"><div className="mini-bar" style={{ width: `${progress}%` }}/></div>
-          <div className="mini-row"><Cover track={current} key={current?.id || 'none'}/><div className="mini-text"><div className="mini-title">{current?.title || 'Nothing playing'}</div><div className="mini-artist">{current ? current.artist : queue.length ? `${queue.length} ${queue.length === 1 ? 'song' : 'songs'} queued. Press play.` : room?.tracks.length ? 'Pick a song in the Library' : 'Upload songs in the Library'}</div></div><div className="mini-controls" onClick={e => e.stopPropagation()}>{transport(false)}</div></div>
+          <div className="mini-row"><Cover track={current} key={current?.id || 'none'}/><div className="mini-text"><div className="mini-title">{current?.title || (room ? 'Nothing playing' : status)}</div><div className="mini-artist">{current ? (localPlaybackPending || !connected ? status : current.artist) : !room ? '' : queue.length ? `${queue.length} ${queue.length === 1 ? 'song' : 'songs'} queued. Press play.` : room?.tracks.length ? 'Pick a song in the Library' : 'Upload songs in the Library'}</div></div><div className="mini-controls" onClick={e => e.stopPropagation()}>{transport(false)}</div></div>
         </div>
       </div>
       <div ref={player} className={`np ${npOpen ? 'open' : ''} ${playing ? 'playing' : ''}`} role="dialog" aria-modal={npOpen || undefined} aria-label="Now playing" aria-hidden={!npOpen} inert={!npOpen} onKeyDown={event => {
@@ -376,8 +364,8 @@ export function App() {
         <div className="np-body">
           <div className={`np-art ${current ? '' : 'logo'}`} style={{ '--h': hueOf(current?.id || 'x') } as React.CSSProperties}>{current?.artwork ? <PrivateArtwork path={current.artwork} alt=""/> : current ? current.title.trim().charAt(0).toUpperCase() : <img src="/icon.svg" alt=""/>}</div>
           <div className="np-info">
-            <div className="np-meta"><h2>{current?.title || 'Nothing playing'}</h2><p>{current ? [current.artist, current.album].filter(Boolean).join(' · ') || 'Unknown artist' : queue.length ? 'Press play to start the queue' : 'Add songs from the Library'}</p></div>
-            <div className="np-seek"><input className="seek-range" aria-label="Song position" type="range" min="0" max={current?.duration || 1} step="0.1" value={seekDraft ?? Math.min(current?.duration || 1, metrics?.position ?? 0)} style={{ '--p': `${progress}%` } as React.CSSProperties} disabled={!connected || !current} onChange={e => setSeekDraft(Number(e.target.value))} onPointerUp={e => { action('seek', { position: Number(e.currentTarget.value) }); setSeekDraft(null); }} onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) { action('seek', { position: Number(e.currentTarget.value) }); setSeekDraft(null); } }} onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)} onLostPointerCapture={() => setSeekDraft(null)} onBlur={() => setSeekDraft(null)} onPointerCancel={() => setSeekDraft(null)}/><div className="np-times"><span>{time(position)}</span><span>{time(duration)}</span></div></div>
+            <div className="np-meta"><h2>{current?.title || (room ? 'Nothing playing' : status)}</h2><p>{current && localPlaybackPending ? status : current ? [current.artist, current.album].filter(Boolean).join(' · ') || 'Unknown artist' : !room ? '' : queue.length ? 'Press play to start the queue' : 'Add songs from the Library'}</p></div>
+            <div className="np-seek"><input className="seek-range" aria-label="Song position" type="range" min="0" max={current?.duration || 1} step="0.1" value={seekDraft ?? Math.min(current?.duration || 1, metrics?.position ?? 0)} style={{ '--p': `${progress}%` } as React.CSSProperties} disabled={!connected || !current || localPlaybackPending} onChange={e => setSeekDraft(Number(e.target.value))} onPointerUp={e => { action('seek', { position: Number(e.currentTarget.value) }); setSeekDraft(null); }} onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) { action('seek', { position: Number(e.currentTarget.value) }); setSeekDraft(null); } }} onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)} onLostPointerCapture={() => setSeekDraft(null)} onBlur={() => setSeekDraft(null)} onPointerCancel={() => setSeekDraft(null)}/><div className="np-times"><span>{localPlaybackPending ? '—' : time(position)}</span><span>{time(duration)}</span></div></div>
             <div className="np-controls"><IconButton label="Shuffle" active={room?.shuffle} disabled={!connected || !room?.tracks.length} onClick={() => action('shuffle', { enabled: !room?.shuffle })}><Shuffle size={22}/></IconButton>{transport(true)}<IconButton label="Open queue" onClick={() => { setView('queue'); setNpOpen(false); }}><ListMusic size={22}/></IconButton></div>
             <footer className="np-footer"><button className="np-device" onClick={openSettings}><Headphones size={18} aria-hidden="true"/><span>Sound & sync</span></button><button className="np-listeners" onClick={() => setPanel('people')}><Users size={18} aria-hidden="true"/><span>{listening} listening</span></button></footer>
           </div>
@@ -386,15 +374,14 @@ export function App() {
       {panel === 'people' && <><div className="sheet-backdrop" onClick={() => setPanel(null)}/><div className="sheet" role="dialog" aria-label="In this room">
         <div className="sheet-grip" onClick={() => setPanel(null)}/>
         <div className="sheet-head"><h3>In this room</h3><span className="small">{listening} of {listeners.length} listening</span></div>
-        <ul className="people">{listeners.map(listener => { const state = listenerState(listener); return <li key={listener.id}><div className="avatar" style={{ '--h': hueOf(listener.name) } as React.CSSProperties}>{listener.name.slice(0, 1).toUpperCase()}</div><div className="who"><b>{listener.name}{listener.id === session.listenerId ? ' (you)' : ''}</b><span className={state.tone}>{state.text}{(listener.latencyMs || listener.autoDelayMs) ? ` · Output compensation ${Math.min(2000, listener.latencyMs + (listener.autoDelayMs || 0))} ms` : ''}</span><span className="listener-telemetry dim-t">Ping: {!connected ? 'Reconnecting' : listener.pingMs == null ? 'Waiting…' : `${Math.round(listener.pingMs)} ms`} · Sync (est.): {listener.driftMs == null ? 'Waiting…' : `${listener.driftMs >= 0 ? '+' : ''}${listener.driftMs.toFixed(1)} ms`}</span></div><span className={`badge ${listener.active ? 'on' : ''}`}>{listener.active ? <><Headphones size={12}/> Listening</> : 'Sound off'}</span></li>; })}</ul>
+        <ul className="people">{listeners.map(listener => { const state = listenerState(listener); return <li key={listener.id}><div className="avatar" style={{ '--h': hueOf(listener.name) } as React.CSSProperties}>{listener.name.slice(0, 1).toUpperCase()}</div><div className="who"><b>{listener.name}{listener.id === session.listenerId ? ' (you)' : ''}</b><span className={state.tone}>{state.text}</span><span className="listener-telemetry dim-t">Ping: {!connected ? 'Reconnecting' : listener.pingMs == null ? 'Waiting…' : `${Math.round(listener.pingMs)} ms`} · Media drift (est.): {listener.driftMs == null ? 'Waiting…' : `${listener.driftMs >= 0 ? '+' : ''}${listener.driftMs.toFixed(1)} ms`}</span></div><span className={`badge ${listener.active ? 'on' : ''}`}>{listener.active ? <><Headphones size={12}/> Listening</> : 'Sound off'}</span></li>; })}</ul>
         <button className="secondary-button full-width" onClick={() => void share()}><Users size={18}/> Invite your people</button>
       </div></>}
     </>}
-    {session && panel === 'settings' && <Modal title="Output synchronization" onClose={() => setPanel(null)} mandatory={!output}>{tuneControls}</Modal>}
     {session && panel === 'player-settings' && <Modal title="Player settings" className="player-settings" onClose={() => setPanel(null)}>
       <section className="player-volume"><h3>Volume</h3><p>This device only</p><div className="volume-row">{volumeControls}</div></section>
       <button className="player-setting-row" aria-pressed={room?.shuffle || false} disabled={!connected || !room?.tracks.length} onClick={() => action('shuffle', { enabled: !room?.shuffle })}><Shuffle size={22} aria-hidden="true"/><span>Shuffle<small>For everyone in the room</small></span><b>{room?.shuffle ? 'On' : 'Off'}</b></button>
-      <button className="player-setting-row" onClick={openSettings}><Headphones size={22} aria-hidden="true"/><span>Sound & sync<small>Output device and timing</small></span><ChevronRight size={20} aria-hidden="true"/></button>
+      <button className="player-setting-row" onClick={openSettings}><Headphones size={22} aria-hidden="true"/><span>Sound & sync<small>Playback diagnostics</small></span><ChevronRight size={20} aria-hidden="true"/></button>
     </Modal>}
     {confirm && <div className="confirm-backdrop" onClick={event => { if (event.target === event.currentTarget) { confirm.resolve(false); setConfirm(null); } }}><div className="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"><h4 id="confirm-title">{confirm.title}</h4><p>{confirm.text}</p><div className="confirm-actions"><button className="secondary-button" autoFocus onClick={() => { confirm.resolve(false); setConfirm(null); }}>Cancel</button><button className={`secondary-button ${confirm.danger ? 'danger-button' : 'ok-button'}`} onClick={() => { confirm.resolve(true); setConfirm(null); }}>{confirm.ok}</button></div></div></div>}
     {toast && <div className="toast" role="status"><span>{toast}</span><IconButton label="Dismiss notification" onClick={() => setToast('')}><X size={17}/></IconButton></div>}
@@ -402,7 +389,7 @@ export function App() {
 }
 
 function DiagnosticsView({ metrics, connected }: { metrics: Diagnostics | null; connected: boolean }) {
-  const values = [ ['Connection', connected ? 'Connected' : 'Reconnecting'], ['Sync state', metrics?.state || 'waiting'], ['Round-trip time', `${(metrics?.rtt || 0).toFixed(1)} ms`], ['Clock offset', `${(metrics?.offset || 0).toFixed(1)} ms`], ['Output timing', metrics?.latencySource === 'automatic' ? 'Automatic (browser estimate)' : metrics?.latencySource === 'manual' ? 'Manual override' : 'Unavailable - manual fallback'], ['Output delay', `${metrics?.latencyMs || 0} ms`], ['Estimated audible drift', metrics?.driftMs == null ? 'Not measured' : `${metrics.driftMs.toFixed(1)} ms`], ['Playback rate', `${(metrics?.rate || 1).toFixed(5)}×`], ['Readiness', metrics?.ready ? 'Ready' : 'Waiting'], ['Timeline version', `${metrics?.version || 0}`] ];
+  const values = [ ['Connection', connected ? 'Connected' : 'Reconnecting'], ['Sync state', metrics?.state || 'waiting'], ['Round-trip time', `${(metrics?.rtt || 0).toFixed(1)} ms`], ['Clock offset', `${(metrics?.offset || 0).toFixed(1)} ms`], ['Estimated media clock drift', metrics?.driftMs == null ? 'Not measured' : `${metrics.driftMs.toFixed(1)} ms`], ['Playback rate', `${(metrics?.rate || 1).toFixed(5)}×`], ['Readiness', metrics?.ready ? 'Ready' : 'Waiting'], ['Timeline version', `${metrics?.version || 0}`] ];
   return <dl className="diagnostics">{values.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>;
 }
 function Welcome({ onJoin, notify, theme, toggleTheme }: { onJoin: (session: Session) => void; notify: (message: string) => void; theme: string; toggleTheme: () => void }) {

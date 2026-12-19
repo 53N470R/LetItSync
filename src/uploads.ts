@@ -43,10 +43,14 @@ export async function uploadSelection<T extends UploadFile>(files: readonly T[],
   send: (batch: readonly T[], progress: (fraction: number) => void) => Promise<UploadResult>,
   options: { signal?: AbortSignal; onProgress?: (percent: number) => void } = {}): Promise<UploadResult> {
   const batches = uploadBatches(files), rejected: string[] = [];
-  let uploaded = 0, completed = 0, previousProgress = 0;
+  let uploaded = 0, completedBytes = 0, previousProgress = 0;
+  const totalBytes = files.reduce((total, file) => total + file.size, 0);
   const progress = (batch: readonly T[], fraction: number) => {
     if (options.signal?.aborted) return;
-    previousProgress = Math.max(previousProgress, Math.min(99, Math.floor((completed + batch.length * Math.max(0, Math.min(1, fraction)) * .95) / files.length * 100)));
+    const batchBytes = batch.reduce((total, file) => total + file.size, 0);
+    const sentBytes = completedBytes + batchBytes * Math.max(0, Math.min(1, fraction));
+    const percent = totalBytes > 0 ? Math.floor(sentBytes / totalBytes * 100) : 0;
+    previousProgress = Math.max(previousProgress, Math.min(99, percent));
     options.onProgress?.(previousProgress);
   };
   options.onProgress?.(0);
@@ -68,7 +72,7 @@ export async function uploadSelection<T extends UploadFile>(files: readonly T[],
           if (error instanceof UploadRequestError && error.status === 413 && !/\b(room|remaining|storage)\b/i.test(error.message)) {
             if (batch.length > 1) {
               const middle = Math.ceil(batch.length / 2); batches.unshift(batch.slice(0, middle), batch.slice(middle));
-            } else { rejected.push(`${batch[0].name.slice(0, 200)}: File exceeds the upload limit.`); completed++; }
+            } else { rejected.push(`${batch[0].name.slice(0, 200)}: File exceeds the upload limit.`); completedBytes += batch[0].size; }
             break;
           }
           throw error;
@@ -78,7 +82,7 @@ export async function uploadSelection<T extends UploadFile>(files: readonly T[],
         if (!Number.isInteger(response.uploaded) || response.uploaded < 0 || response.uploaded > batch.length ||
           !Array.isArray(response.rejected) || response.rejected.some(value => typeof value !== 'string') ||
           response.uploaded + response.rejected.length !== batch.length) throw new Error('Unexpected upload response. Check the library before uploading these songs again.');
-        uploaded += response.uploaded; rejected.push(...response.rejected); completed += batch.length;
+        uploaded += response.uploaded; rejected.push(...response.rejected); completedBytes += batch.reduce((total, file) => total + file.size, 0);
       }
       progress([], 0);
     }

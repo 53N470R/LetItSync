@@ -32,7 +32,7 @@ for (const seekDelay of [80, 350]) test(`late Next commit aligns before playback
     send(){},device(){},recover(){},action(){},onClock(){}};
   const engine = new PlaybackEngine(connection as any);
   try {
-    engine.enabled = true; engine.loader.currentId = 'b'; engine.setLatency(80);
+    engine.enabled = true; engine.loader.currentId = 'b';
     const room: RoomSnapshot = {code:'TEST',title:'Next',tracks:[{id:'b',title:'B',artist:'',album:'',bytes:1,duration:120,mime:'audio/wav',artwork:null,uploadedBy:''}],
       listeners:[],shuffle:false,history:['a','b'],historyIndex:1,playedIds:['a','b'],queue:[],nextTrackId:null,serverTime:performance.now(),
       timeline:{version:2,trackId:'b',status:'preparing',position:0,anchorTime:0,pauseAt:null}};
@@ -40,7 +40,7 @@ for (const seekDelay of [80, 350]) test(`late Next commit aligns before playback
     room.timeline = {...room.timeline,status:'playing',anchorTime:performance.now()-1000};
     const playing = once(engine.audio,'playing');
     await engine.apply(room); await playing;
-    const driftMs = (audiblePosition(engine.audio.currentTime,engine.latencyMs)-roomPosition(room.timeline,performance.now()))*1000;
+    const driftMs = (engine.audio.currentTime-roomPosition(room.timeline,performance.now()))*1000;
     console.log(`First audible estimate after ${seekDelay}ms seek: ${driftMs.toFixed(2)}ms`);
     assert.ok(Math.abs(driftMs)<20,`started ${driftMs.toFixed(1)}ms out of sync`);
     const audio = engine.audio as unknown as AudioOutput, before = {seeks:audio.seeks,pauses:audio.pauses};

@@ -116,12 +116,12 @@ test('real HTTP/WS server isolates rooms and handles hostile requests/uploads', 
       const onTiming = (raw: WebSocket.RawData) => {
         const message = JSON.parse(String(raw));
         const listener = message.type === 'listeners' && message.listeners.find((d: any) => d.id === a.listenerId);
-        if (listener?.latencyMs === 700 && listener.autoDelayMs === 80) { clearTimeout(timeout); ws.off('message', onTiming); resolve(listener); }
+        if (listener?.latencyMs === 0 && listener.autoDelayMs === 0 && listener.driftMs === 37) { clearTimeout(timeout); ws.off('message', onTiming); resolve(listener); }
       };
       ws.on('message', onTiming);
     });
-    ws.send(JSON.stringify({ type: 'report', version: liveRoom.timeline.version, ready: false, driftMs: null, state: 'waiting', watchListeners: true, latencyMs: 700, autoDelayMs: 80 }));
-    assert.equal((await automaticTiming).latencyMs, 700);
+    ws.send(JSON.stringify({ type: 'report', version: liveRoom.timeline.version, ready: false, driftMs: 37, state: 'waiting', watchListeners: true, latencyMs: 700, autoDelayMs: 80 }));
+    assert.equal((await automaticTiming).latencyMs, 0, "legacy reports cannot re-enable compensation");
     assert.equal(stateBroadcasts, 0, '100ms output reports must not broadcast full room snapshots');
     ws.off('message', countStates);
     const delayed = await socket(b, url, false), delayedPongs: Buffer[] = [];

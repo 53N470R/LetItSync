@@ -18,13 +18,13 @@ test('progress follows native audio events and ending requests authority state w
     send(){},device(){},onClock(){},recover(){recoveries++;},action(){actions++;}};
   const {PlaybackEngine}=await import('../src/sync/playback.js');const engine=new PlaybackEngine(connection as any);
   try{
-    engine.enabled=true;engine.loader.currentId='a';engine.setLatency(100);
+    engine.enabled=true;engine.loader.currentId='a';
     const room:RoomSnapshot={code:'TEST',title:'Progress',tracks:[{id:'a',title:'A',artist:'',album:'',duration:120,bytes:1,mime:'audio/wav',artwork:null,uploadedBy:''}],
       listeners:[],queue:[],nextTrackId:null,shuffle:false,history:[],historyIndex:0,playedIds:[],serverTime:at,
       timeline:{version:1,trackId:'a',status:'playing',position:0,anchorTime:-10000,pauseAt:null}};
     (engine as any).room=room;engine.metrics.ready=true;
     at+=100;(engine as any).control();
-    assert.ok(Math.abs(engine.metrics.position-12.4)<.001,'display the local audible playhead rather than the room prediction');
+    assert.ok(Math.abs(engine.metrics.position-12.5)<.001,'display the local media playhead rather than the room prediction');
     const before=engine.metrics.position;engine.audio.currentTime+=.1;at+=100;
     engine.audio.dispatchEvent(new Event('timeupdate'));
     assert.ok(engine.metrics.position>before+.09,'native timeupdate must refresh progress without a local timer');

@@ -4,11 +4,11 @@ import { Room } from '../server/rooms.js';
 import { ShuffleQueue } from '../server/shuffle.js';
 import { DriftController } from '../src/sync/controller.js';
 import { ServerClock } from '../src/sync/clock.js';
-import { audiblePosition, pipelineStart } from '../shared/protocol.js';
+import { audiblePosition } from '../shared/protocol.js';
 import type { StoredRoom, Storage } from '../server/storage.js';
 
 const delays = [0, 100, 280, 400, 500, 600, 700, 900];
-for (const delay of delays) test(`speaker and ${delay}ms output share readiness and audible start`, () => {
+for (const delay of delays) test(`legacy ${delay}ms device report cannot delay the room start`, () => {
   let saved: StoredRoom;
   const storage = { cloud: false, assertMemberCapacity() {}, save: (data: StoredRoom) => { saved = structuredClone(data); } } as unknown as Storage;
   const stored: StoredRoom = {
@@ -33,8 +33,7 @@ for (const delay of delays) test(`speaker and ${delay}ms output share readiness 
   room.ready(delayed.listenerId, version, 'a');
   assert.equal(room.timeline.status, 'playing');
   const anchor = room.timeline.anchorTime;
-  assert.equal(pipelineStart(anchor, delay) + delay, anchor);
-  assert.ok(Math.abs(audiblePosition(10 + delay / 1000, delay) - 10) < 1e-9);
+  assert.ok(room.snapshot().listeners.every(listener => listener.latencyMs === 0));
   action('mark-played', { trackId: 'b' });
   assert.deepEqual(room.snapshot().queue, ['c']);
   action('enqueue-played');
@@ -55,7 +54,7 @@ for (const delay of delays) test(`speaker and ${delay}ms output share readiness 
   assert.ok(room.timeline.position >= 1 && room.timeline.position < 1.1);
 });
 
-test('client scheduler aligns simulated speaker, wired and Bluetooth outputs without queue-triggered restarts', async () => {
+test('client scheduler aligns simulated media positions without queue-triggered restarts', async () => {
   // Only browser audio/device APIs are simulated; scheduling, loading and control are production code.
   const originals = new Map<string, PropertyDescriptor | undefined>();
   const install = (key: string, value: unknown) => {
@@ -96,17 +95,17 @@ test('client scheduler aligns simulated speaker, wired and Bluetooth outputs wit
         send(message: { type: string; rttMs?: number }) { sent.push(message); }, device() {}, recover() {}, action() {}, onClock() {}
       };
       const engine = new PlaybackEngine(connection as any); engines.push(engine);
-      engine.enabled = true; engine.setLatency(delay);
+      engine.enabled = true;
       await engine.apply(fixture);
     }
     await new Promise(resolve => setTimeout(resolve, 1750));
-    const positions = engines.map(engine => audiblePosition(engine.audio.currentTime, engine.latencyMs));
+    const positions = engines.map(engine => engine.audio.currentTime);
     console.log(`Simulated output spread: ${((Math.max(...positions) - Math.min(...positions)) * 1000).toFixed(2)}ms`);
     assert.ok(Math.max(...positions) - Math.min(...positions) < .03, `audible spread ${positions}`);
     for (const engine of engines) {
       const audio = engine.audio as unknown as AudioOutput;
       assert.equal(audio.paused, false); assert.equal(audio.starts.length, 1);
-      const feedStartError = audio.starts[0] + engine.latencyMs - fixture.timeline.anchorTime;
+      const feedStartError = audio.starts[0] - fixture.timeline.anchorTime;
       assert.ok(Math.abs(feedStartError) < 30, `start error ${feedStartError}ms`);
       await engine.apply({ ...fixture, queue: ['b'] });
       assert.equal(audio.starts.length, 1, 'queue broadcast must not restart the output');
@@ -127,15 +126,15 @@ test('client scheduler aligns simulated speaker, wired and Bluetooth outputs wit
     for (const engine of engines) await engine.apply(fixture);
     await new Promise(resolve => setTimeout(resolve, 1400));
     for (const engine of engines) {
-      const audible = audiblePosition(engine.audio.currentTime, engine.latencyMs);
+      const audible = engine.audio.currentTime;
       const expected = 30 + (performance.now() - fixture.timeline.anchorTime) / 1000;
       assert.ok(Math.abs(audible - expected) < .03, 'shared seek preserves output alignment');
     }
     const late = new PlaybackEngine(engines[0].connection); engines.push(late);
-    late.enabled = true; late.setLatency(700); await late.apply(fixture);
+    late.enabled = true; await late.apply(fixture);
     await new Promise(resolve => setTimeout(resolve, 180));
     const lateExpected = 30 + (performance.now() - fixture.timeline.anchorTime) / 1000;
-    assert.ok(Math.abs(audiblePosition(late.audio.currentTime, 700) - lateExpected) < .03, 'late Bluetooth output catches up');
+    assert.ok(Math.abs(late.audio.currentTime - lateExpected) < .03, 'late media player catches up');
     const local = engines[0];
     local.pause(); assert.equal(local.audio.paused, true, 'the pause button stops locally before a server reply');
     const starting = local.apply({ ...fixture, timeline: { ...fixture.timeline, version: 4, anchorTime: performance.now() + 200 } });
@@ -159,7 +158,7 @@ test('client scheduler aligns simulated speaker, wired and Bluetooth outputs wit
     const fast = { ...fixture, timeline: { ...fixture.timeline, version: 6, position: 12, anchorTime: performance.now() + 800 } };
     await Promise.all(engines.map(engine => engine.apply(fast)));
     await new Promise(resolve => setTimeout(resolve, 850));
-    const fastPositions = engines.map(engine => audiblePosition(engine.audio.currentTime, engine.latencyMs));
+    const fastPositions = engines.map(engine => engine.audio.currentTime);
     const fastSpread = Math.max(...fastPositions) - Math.min(...fastPositions);
     assert.ok(engines.every(engine => !engine.audio.paused));
     assert.ok(fastSpread < .03, `100ms scheduling allowance preserves output alignment: ${fastPositions}`);
@@ -238,4 +237,17 @@ test('high and jittering RTT clocks keep a stable offset while rejected samples 
   const jitter = new ServerClock();
   for (const [i, rtt] of [20, 28, 22, 900, 24, 1100, 21, 25].entries()) { const sent = i * 1500; jitter.record(sent, sent + rtt, sent + rtt / 2 + 45, sent + rtt / 2 + 45); }
   assert.equal(jitter.ready, true); assert.equal(jitter.offset, 45); assert.ok(jitter.rtt < 30);
+});
+
+
+test('clock acquisition discards asymmetric startup probes when a lower RTT arrives', () => {
+  const clock = new ServerClock();
+  clock.record(0, 240, 220, 220);
+  clock.record(300, 540, 520, 520);
+  clock.record(600, 620, 625, 625);
+  assert.equal(clock.ready, false);
+  clock.record(700, 720, 725, 725);
+  clock.record(800, 820, 825, 825);
+  assert.equal(clock.ready, true);
+  assert.equal(clock.offset, 15);
 });

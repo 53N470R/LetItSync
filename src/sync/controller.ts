@@ -1,5 +1,5 @@
 import { clamp } from '../../shared/protocol.js';
-export type SyncState = 'waiting' | 'loading' | 'starting' | 'synced' | 'minor correction' | 'major correction' | 'reconnecting' | 'enable audio';
+export type SyncState = 'waiting' | 'downloading' | 'loading' | 'starting' | 'synced' | 'minor correction' | 'major correction' | 'reconnecting' | 'enable audio' | 'audio error';
 // Two devices each within 5ms of the authority have at most 10ms estimated separation.
 export const SYNC_TARGET_MS = 5;
 // Scale the entire recovery response in time, including filtering and braking.
@@ -20,7 +20,7 @@ export class DriftController {
     const magnitude = Math.abs(this.filteredDrift);
     if (magnitude > .003) this.correcting = true;
     else if (magnitude < .0015) this.correcting = false;
-    // Positive drift means audible audio is ahead: slow down. Negative: speed up.
+    // Positive drift means the media position is ahead: slow down. Negative: speed up.
     const limit = RECOVERY_SPEED * (.005 + .010 * clamp((magnitude - .015) / .085, 0, 1));
     const slew = .004 * RECOVERY_SPEED * RECOVERY_SPEED;
     const offset = this.rate - 1;

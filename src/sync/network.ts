@@ -113,9 +113,8 @@ export class RoomConnection {
     this.active = active; this.latencyMs = latencyMs;
     if (announce) this.send({ type: 'device', active, latencyMs });
   }
-  recover(resetClock = false): void {
+  recover(): void {
     if (this.connected) {
-      if (resetClock) { this.clock.reset(); this.pendingPings.clear(); this.lastPingAt = -Infinity; }
       this.refreshClock(); this.send({ type: 'get-state' });
     }
     else if (!this.disposed && this.ws?.readyState !== WebSocket.CONNECTING) {

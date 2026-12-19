@@ -63,9 +63,18 @@ for (const mode of ['already locked', 'lock during transition', 'all timers susp
     const nextApply = engine.apply(nextRoom); await flush();
     at += 100; connection.onClock();
     assert.equal(engine.metrics.driftMs, null, 'the old song must not report drift against the next song');
-    assert.equal(engine.metrics.state, 'loading', 'keep loading visible while the previous source is retained');
+    assert.equal(engine.metrics.state, 'downloading', 'keep loading visible while the previous source is retained');
     assert.equal(engine.audio.playbackRate, 1, 'do not correct the previous song against the new timeline');
     finishNextDownload('blob:c'); await nextApply;
+    engine.loader.load = async () => 'blob:c';
+    connection.connected = false; engine.setConnected(false);
+    at += 400; connection.onClock(); await flush();
+    assert.equal(engine.audio.paused, true, 'do not fire an obsolete start after transport loss');
+    assert.equal(engine.metrics.driftMs, null);
+    connection.connected = true; engine.setConnected(true);
+    await engine.apply(nextRoom);
+    at += 150; connection.onClock(); await flush();
+    assert.equal(engine.audio.paused, false, 'prepare a fresh start against the rejoined timeline');
   } finally {
     engine.dispose(); void preparing?.catch(() => {});
     for (const [key, original] of originals) {

@@ -403,8 +403,6 @@ wss.on('connection', (ws, req) => {
       } else if (message.type === 'report') {
         d.watchListeners = Boolean(message.watchListeners); d.reportAt = received;
         if (message.version !== undefined && message.version !== room.timeline.version) return;
-        d.autoDelayMs = message.autoDelayMs ?? d.autoDelayMs;
-        d.latencyMs = message.latencyMs ?? d.latencyMs;
         d.driftMs = typeof message.driftMs === 'number' && Number.isFinite(message.driftMs) ? Math.min(60_000, Math.max(-60_000, message.driftMs)) : null;
         d.syncState = typeof message.state === 'string' ? message.state.slice(0, 40) : 'waiting';
         d.ready = Boolean(message.ready);

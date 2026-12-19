@@ -76,3 +76,21 @@ test('Retry-After parsing bounds waits and does not turn an absent header into a
   assert.equal(retryAfter(null), undefined); assert.equal(retryAfter(''), undefined); assert.equal(retryAfter('nonsense'), undefined);
   assert.equal(retryAfter('-1'), undefined); assert.equal(retryAfter('60'), 60_000); assert.equal(retryAfter('10000'), 120_000);
 });
+
+
+test('transfer progress follows bytes and stays below completion while the server responds', async () => {
+  const selected = [{ name: 'audio.wav', size: 22_300_000 }];
+  const progress: number[] = [];
+  let finish!: () => void;
+  const finalizing = new Promise<void>(resolve => { finish = resolve; });
+  const request = uploadSelection(selected, async (_batch, transfer) => {
+    transfer(.5);
+    transfer(1);
+    await finalizing;
+    return { uploaded: 1, rejected: [] };
+  }, { onProgress: percent => progress.push(percent) });
+  assert.deepEqual(progress, [0, 50, 99]);
+  finish();
+  assert.equal((await request).uploaded, 1);
+  assert.equal(progress.at(-1), 100);
+});

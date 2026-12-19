@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, randomInt } from 'node:crypto';
 import type { WebSocket } from 'ws';
-import { clamp, MAX_LATENCY_MS, normalizeCode, roomPosition } from '../shared/protocol.js';
+import { clamp, normalizeCode, roomPosition } from '../shared/protocol.js';
 import type { Action, ClientMessage, Listener, RoomSnapshot, ServerMessage, Session, Timeline } from '../shared/protocol.js';
 import { now } from './clock.js';
 import { ShuffleQueue } from './shuffle.js';
@@ -90,7 +90,7 @@ export class Room {
     const message = JSON.stringify({ type: 'state', room: this.snapshot() } satisfies ServerMessage);
     for (const d of this.devices.values()) if (d.socket) send(d.socket, message);
   }
-  attach(ws: WebSocket, token: string, latencyMs: number, active: boolean): Device {
+  attach(ws: WebSocket, token: string, _latencyMs: number, active: boolean): Device {
     const member = this.authenticate(token);
     if (!member) throw new Error('Your room session expired. Join again.');
     const old = this.devices.get(member.id);
@@ -99,7 +99,7 @@ export class Room {
     this.emptySince = null;
     old?.socket?.close(4001, 'Connected in another tab');
     const d: Device = { id: member.id, name: member.name, socket: ws, connected: true, active,
-      latencyMs: clamp(Number(latencyMs) || 0, 0, MAX_LATENCY_MS), ready: false, readyVersion: -1, rttMs: 200, driftMs: null, syncState: 'waiting', lastSeen: now(),
+      latencyMs: 0, ready: false, readyVersion: -1, rttMs: 200, driftMs: null, syncState: 'waiting', lastSeen: now(),
       pingMs: null, watchListeners: false, reportAt: null, pingAt: null, autoDelayMs: 0 };
     this.devices.set(d.id, d);
     this.barrier?.participants.delete(d.id); this.barrier?.ready.delete(d.id);
@@ -126,9 +126,9 @@ export class Room {
     catch { this.stored.tracks = previousTracks; this.shuffle = new ShuffleQueue(previousShuffle); this.stored.shuffle = this.shuffle.data; throw new Error('Room storage is unavailable.'); }
     this.broadcast();
   }
-  updateDevice(id: string, active: boolean, latencyMs: number): void {
+  updateDevice(id: string, active: boolean, _latencyMs: number): void {
     const d = this.devices.get(id); if (!d) return;
-    const delay = clamp(Number(latencyMs) || 0, 0, MAX_LATENCY_MS);
+    const delay = 0;
     if (d.active === active && d.latencyMs === delay) return;
     d.active = active; d.latencyMs = delay;
     if (!d.active) this.barrier?.participants.delete(id);
@@ -196,8 +196,7 @@ export class Room {
     if (!ready.length) return;
     // One ready listener can start. Late devices catch up without rescheduling the room.
     const rtt = Math.max(...ready.map(device => device.rttMs));
-    const outputDelay = Math.max(...ready.map(device => Math.min(MAX_LATENCY_MS, device.latencyMs + device.autoDelayMs)));
-    this.stored.timeline = { ...this.timeline, status: 'playing', anchorTime: now() + outputDelay + Math.max(100, Math.ceil(rtt * 2)), pauseAt: null };
+    this.stored.timeline = { ...this.timeline, status: 'playing', anchorTime: now() + Math.max(100, Math.ceil(rtt * 2)), pauseAt: null };
     this.barrier = null; this.persist(); this.broadcast();
   }
   ready(id: string, version: number, trackId: string, rttMs = 200): void {

@@ -67,7 +67,7 @@ test('30 legitimate device changes remain connected and leave the timeline uncha
     })));
     assert.ok(sockets.every(ws => ws.readyState === WebSocket.OPEN));
     const state = await (await server.request('/api/rooms/REVIEW', auth)).json() as any;
-    assert.equal(state.listeners.length, 30); assert.ok(state.listeners.every((listener: any) => listener.latencyMs === 100));
+    assert.equal(state.listeners.length, 30); assert.ok(state.listeners.every((listener: any) => listener.latencyMs === 0));
     assert.deepEqual(state.timeline, before.timeline); assert.equal(state.timeline.status, 'idle');
     assert.ok(state.listeners.every((listener: any) => !('readyVersion' in listener)));
   } finally { for (const ws of sockets) ws.terminate(); await server.stop(); }

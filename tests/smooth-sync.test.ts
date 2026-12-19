@@ -90,7 +90,7 @@ test('a 500ms gap recovers 1.5 times faster within the continuous rate bound', (
   }
 });
 
-test('changing output delay, recovering and correcting drift never interrupt an already playing track', async t => {
+test('recovering and correcting media drift never interrupt an already playing track', async t => {
   class AudioOutput extends EventTarget {
     paused = true; readyState = 4; seeking = false; muted = false; volume = .8; src = '';
     playbackRate = 1; preload = ''; preservesPitch = true;
@@ -134,10 +134,6 @@ test('changing output delay, recovering and correcting drift never interrupt an 
     await engine.apply(room);
     await new Promise(resolve => setTimeout(resolve, 180));
     const before = { starts: audio.starts, pauses: audio.pauses, seeks: audio.seeks, volume: audio.volume };
-    engine.setLatency(700);
-    await new Promise(resolve => setTimeout(resolve, 140));
-    assert.equal(audio.seeks, before.seeks, 'Bluetooth adjustment must not jump the audio');
-    assert.equal(audio.volume, before.volume, 'Bluetooth adjustment must not fade the audio');
     await engine.apply(room, true);
     engine.setConnected(false); engine.setConnected(true);
     await engine.apply(room, true);
@@ -149,8 +145,6 @@ test('changing output delay, recovering and correcting drift never interrupt an 
     assert.equal(reports.length - beforeReports, 100, 'fresh clock samples must run correction every 100ms even without interval callbacks');
     const correctingRate = audio.playbackRate;
     assert.notEqual(correctingRate, 1);
-    engine.setLatency(650);
-    assert.equal(audio.playbackRate, correctingRate, 'latency updates must preserve ongoing drift correction');
     (globalThis.document as any).hidden = true;
     globalThis.document.dispatchEvent(new Event('visibilitychange'));
     assert.equal(audio.playbackRate, correctingRate, 'locking the phone must not disable correction');
